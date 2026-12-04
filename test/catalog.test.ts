@@ -333,6 +333,15 @@ describe("A2 discovery", () => {
     })
   })
 
+  test("it passes sessionOnly metadata during discovery when sessionOnlyConfig is advertised", async () => {
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], sessionOnlyConfig: true })
+    const { models: catalog } = await discover({ binary: process.execPath, args: f.args, env: process.env })
+    expect(catalog).toHaveLength(MODELS.length)
+    const cfgWrites = log(f.stateDir).filter((entry) => entry.ev === "config" && entry.configId === "model")
+    expect(cfgWrites.length).toBeGreaterThan(0)
+    expect(cfgWrites.every((entry) => (entry.meta as { sessionOnly?: boolean } | undefined)?.sessionOnly === true)).toBe(true)
+  })
+
   // Last in the file: an unprovable teardown deliberately keeps its registration,
   // so it must not colour another test's process accounting.
   test.skipIf(process.platform !== "win32")("a child whose tree cannot be proven gone is an error", async () => {

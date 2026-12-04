@@ -47,6 +47,7 @@
 // prompt of 569231 tokens, not a counter that exceeds its own total.
 
 import type { LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider"
+import { PROVIDER_ID } from "../config.ts"
 
 export type FinishReason = "stop" | "length" | "tool-calls" | "other"
 
@@ -67,8 +68,13 @@ export type TurnEvent =
       readonly text: string
       readonly isError: boolean
     }
-  | { readonly type: "usage"; readonly usage: LanguageModelV3Usage }
-  | { readonly type: "finish"; readonly reason: FinishReason; readonly raw: string | undefined }
+  | { readonly type: "usage"; readonly usage: LanguageModelV3Usage; readonly contextTokens?: number }
+  | {
+      readonly type: "finish"
+      readonly reason: FinishReason
+      readonly raw: string | undefined
+      readonly contextTokens?: number
+    }
 
 export const EMPTY_USAGE: LanguageModelV3Usage = {
   inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
@@ -86,6 +92,7 @@ export function make(): (event: TurnEvent) => LanguageModelV3StreamPart[] {
   let block: { kind: "text" | "reasoning"; id: string } | undefined
   let counter = 0
   let usage: LanguageModelV3Usage = EMPTY_USAGE
+  let contextTokens: number | undefined
   let finished = false
 
   function close(): LanguageModelV3StreamPart[] {
@@ -160,11 +167,22 @@ export function make(): (event: TurnEvent) => LanguageModelV3StreamPart[] {
       }
       case "usage": {
         usage = event.usage
+        if (event.contextTokens !== undefined) contextTokens = event.contextTokens
         return []
       }
       case "finish": {
         finished = true
-        return [...close(), { type: "finish", finishReason: { unified: event.reason, raw: event.raw }, usage }]
+        const ctx = event.contextTokens ?? contextTokens
+        const part: LanguageModelV3StreamPart =
+          ctx === undefined
+            ? { type: "finish", finishReason: { unified: event.reason, raw: event.raw }, usage }
+            : {
+                type: "finish",
+                finishReason: { unified: event.reason, raw: event.raw },
+                usage,
+                providerMetadata: { [PROVIDER_ID]: { contextTokens: ctx } },
+              }
+        return [...close(), part]
       }
     }
   }

@@ -22,7 +22,7 @@ import type { CreateElicitationRequest, CreateElicitationResponse } from "@agent
 import { client as acpClient, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk"
 import { CLIENT_INFO } from "../config.ts"
 import { Tail, sanitize } from "../redact.ts"
-import { spawn, stop, type SpawnSeam, type Teardown } from "../runtime/process.ts"
+import { killUncontainedTree, spawn, stop, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import type { McpServerEntry } from "./bridge.ts"
 
 /** What `initialize` said this runtime can take in a prompt (ARCHITECTURE §3.2). */
@@ -31,24 +31,46 @@ export interface RuntimeCapabilities {
   readonly image: boolean
   /** `agentCapabilities.sessionCapabilities.fork`: `session/fork` is served. */
   readonly fork: boolean
+  /** `agentCapabilities.sessionCapabilities.systemPrompt`: `systemPrompt` is accepted on session creation/load. */
+  readonly systemPrompt: boolean
+  /** Runtime supports session-scoped model/thinking writes via `_meta.sessionOnly`. */
+  readonly sessionOnlyConfig: boolean
 }
 
 /** Nothing is assumed: a runtime that says nothing about images takes text only. */
-const TEXT_ONLY: RuntimeCapabilities = { image: false, fork: false }
+const TEXT_ONLY: RuntimeCapabilities = {
+  image: false,
+  fork: false,
+  systemPrompt: false,
+  sessionOnlyConfig: false,
+}
 
 function capabilitiesOf(answer: unknown): RuntimeCapabilities {
+  // SAFETY: `initialize` returns an ACP `InitializeResponse` object; optional fields are narrowed below.
   const agent = (answer as {
     agentCapabilities?: {
       promptCapabilities?: { image?: unknown }
-      sessionCapabilities?: { fork?: unknown }
+      sessionCapabilities?: {
+        fork?: unknown
+        systemPrompt?: unknown
+        sessionOnlyConfig?: unknown
+        _meta?: { systemPrompt?: unknown; sessionOnlyConfig?: unknown }
+      }
+      _meta?: { sessionOnlyConfig?: unknown }
     }
   } | undefined)?.agentCapabilities
+  const sys = agent?.sessionCapabilities?.systemPrompt ?? agent?.sessionCapabilities?._meta?.systemPrompt
   return {
     image: agent?.promptCapabilities?.image === true,
     // ACP says the capability is an object when it is served. The object is
     // reserved for future fork options, so its presence — not a field in it — is
     // the answer this build reads.
     fork: agent?.sessionCapabilities?.fork !== undefined && agent.sessionCapabilities.fork !== null,
+    systemPrompt: sys !== undefined && sys !== null,
+    sessionOnlyConfig:
+      agent?._meta?.sessionOnlyConfig === true ||
+      agent?.sessionCapabilities?.sessionOnlyConfig === true ||
+      agent?.sessionCapabilities?._meta?.sessionOnlyConfig === true,
   }
 }
 
@@ -285,8 +307,17 @@ export class AcpClient {
     return this.runtime
   }
 
-  async newSession(cwd: string, mcpServers: readonly McpServerEntry[] = []): Promise<SessionResponse> {
-    return this.request("session/new", { cwd, mcpServers })
+  async newSession(
+    cwd: string,
+    mcpServers: readonly McpServerEntry[] = [],
+    systemPrompt?: { readonly append: string },
+  ): Promise<SessionResponse> {
+    const params: Record<string, unknown> = { cwd, mcpServers }
+    if (systemPrompt !== undefined) {
+      params.systemPrompt = systemPrompt
+      params._meta = { systemPrompt }
+    }
+    return this.request("session/new", params)
   }
 
   /**
@@ -295,8 +326,18 @@ export class AcpClient {
    * suppress updates while it is in flight. The same `mcpServers` are declared
    * again, so a reloaded session gets the host tools back too.
    */
-  async loadSession(sessionId: string, cwd: string, mcpServers: readonly McpServerEntry[] = []): Promise<SessionResponse> {
-    return this.request("session/load", { sessionId, cwd, mcpServers })
+  async loadSession(
+    sessionId: string,
+    cwd: string,
+    mcpServers: readonly McpServerEntry[] = [],
+    systemPrompt?: { readonly append: string },
+  ): Promise<SessionResponse> {
+    const params: Record<string, unknown> = { sessionId, cwd, mcpServers }
+    if (systemPrompt !== undefined) {
+      params.systemPrompt = systemPrompt
+      params._meta = { systemPrompt }
+    }
+    return this.request("session/load", params)
   }
 
   /**
@@ -352,8 +393,15 @@ export class AcpClient {
     await this.request("session/close", { sessionId })
   }
 
-  async setConfigOption(sessionId: string, configId: string, value: string): Promise<SetConfigResponse> {
-    return this.request("session/set_config_option", { sessionId, configId, value })
+  async setConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string,
+    options?: { readonly sessionOnly?: boolean },
+  ): Promise<SetConfigResponse> {
+    const params: Record<string, unknown> = { sessionId, configId, value }
+    if (options?.sessionOnly === true) params._meta = { sessionOnly: true }
+    return this.request("session/set_config_option", params)
   }
 
   async prompt(sessionId: string, content: ReadonlyArray<Record<string, unknown>>): Promise<PromptResponse> {
@@ -405,11 +453,7 @@ export class AcpClient {
     }
     const pid = this.child.pid
     if (pid === undefined) return
-    try {
-      process.kill(-pid, "SIGKILL")
-    } catch {
-      // Already gone.
-    }
+    killUncontainedTree(pid, this.child)
   }
 
   /** Closes the connection and the child's whole tree. Bounded by `stop`. */

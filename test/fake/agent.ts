@@ -468,6 +468,10 @@ interface Script {
   readonly levelMeta?: boolean
   /** Advertise `promptCapabilities.image` on `initialize`; absent is text only. */
   readonly imageCapability?: boolean
+  /** Advertise `sessionCapabilities.systemPrompt` on `initialize`. */
+  readonly systemPromptCapability?: boolean
+  /** Advertise `_meta.sessionOnlyConfig` on `initialize`. */
+  readonly sessionOnlyConfig?: boolean
   readonly turns?: ReadonlyArray<ReadonlyArray<Step>>
 }
 
@@ -1088,6 +1092,10 @@ async function handle(line: string): Promise<void> {
     case "initialize": {
       log({ ev: "recv", method, clientInfo: params.clientInfo, capabilities: params.clientCapabilities })
       if (script.stallInitializeMs) await delay(script.stallInitializeMs)
+      const sessionCapabilities: Record<string, unknown> = {}
+      if (script.history === true) sessionCapabilities.fork = {}
+      if (script.systemPromptCapability === true) sessionCapabilities.systemPrompt = {}
+      if (script.sessionOnlyConfig === true) sessionCapabilities.sessionOnlyConfig = true
       send({
         id,
         result: {
@@ -1100,7 +1108,7 @@ async function handle(line: string): Promise<void> {
             },
             // A session can be reopened, which is what §3.1 relies on.
             loadSession: true,
-            ...(script.history === true ? { sessionCapabilities: { fork: {} } } : {}),
+            ...(Object.keys(sessionCapabilities).length > 0 ? { sessionCapabilities } : {}),
           },
           authMethods: [],
           agentInfo: { name: "fake-vibe", version: "0.0.0" },
@@ -1115,7 +1123,14 @@ async function handle(line: string): Promise<void> {
       histories.set(sessionId, [])
       persistHistories()
       loads.set(sessionId, 1)
-      log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
+      log({
+        ev: "recv",
+        method,
+        cwd: params.cwd,
+        mcpServers: params.mcpServers,
+        sessionId,
+        ...(params.systemPrompt !== undefined ? { systemPrompt: params.systemPrompt } : {}),
+      })
       // Vibe spawns every declared MCP server when the session opens.
       mcpSpawnAll(params.mcpServers)
       // A new session starts on Vibe's own default mode, not on this provider's.
@@ -1129,7 +1144,14 @@ async function handle(line: string): Promise<void> {
       turnActive = false
       const sessionId = String(params.sessionId)
       loads.set(sessionId, (loads.get(sessionId) ?? 0) + 1)
-      log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
+      log({
+        ev: "recv",
+        method,
+        cwd: params.cwd,
+        mcpServers: params.mcpServers,
+        sessionId,
+        ...(params.systemPrompt !== undefined ? { systemPrompt: params.systemPrompt } : {}),
+      })
       // The crash left this session's own turn active, and the load reports the session
       // with it still running (`vibe/app_server/session.py:392`).
       if (script.staleTurn !== undefined) {
@@ -1262,7 +1284,7 @@ async function handle(line: string): Promise<void> {
       const configId = String(params.configId)
       const value = String(params.value)
       const sessionId = String(params.sessionId)
-      log({ ev: "config", configId, value })
+      log({ ev: "config", configId, value, ...(params._meta !== undefined ? { meta: params._meta } : {}) })
       if (configId === "model") {
         catalogLoaded = true
         currentModel = value

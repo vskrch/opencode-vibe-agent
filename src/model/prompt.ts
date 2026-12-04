@@ -171,10 +171,74 @@ function imagesOf(content: unknown): ImageBlock[] {
  * valid — and a record that does carry one now fails the check instead, so a session
  * restarts rather than silently dropping the new payload.
  */
+/**
+ * Bounded LRU cache of base64 image SHA-256 digests so follow-up turns in a session with
+ * image attachments do not re-hash payloads on every request while capping memory retention.
+ */
+const IMAGE_HASH_CACHE_MAX = 128
+const IMAGE_HASH_CACHE_MAX_CHARS = 16 * 1024 * 1024
+const IMAGE_HASH_MAX_ITEM_CHARS = 4 * 1024 * 1024
+const imageHashCache = new Map<string, string>()
+let imageHashCacheChars = 0
+
+function sha256Cached(data: string): string {
+  const cached = imageHashCache.get(data)
+  if (cached !== undefined) {
+    // Refresh recency for LRU eviction.
+    imageHashCache.delete(data)
+    imageHashCache.set(data, cached)
+    return cached
+  }
+  const digest = createHash("sha256").update(data).digest("hex")
+  if (data.length > IMAGE_HASH_MAX_ITEM_CHARS) return digest
+  while (
+    imageHashCache.size > 0 &&
+    (imageHashCache.size >= IMAGE_HASH_CACHE_MAX || imageHashCacheChars + data.length > IMAGE_HASH_CACHE_MAX_CHARS)
+  ) {
+    const oldest = imageHashCache.keys().next().value
+    if (oldest === undefined) break
+    imageHashCache.delete(oldest)
+    imageHashCacheChars -= oldest.length
+  }
+  imageHashCache.set(data, digest)
+  imageHashCacheChars += data.length
+  return digest
+}
+
 function keyOf(text: string, images: ReadonlyArray<ImageBlock>): string {
   if (images.length === 0) return text
-  const prints = images.map((image) => createHash("sha256").update(image.data).digest("hex"))
+  const prints = images.map((image) => sha256Cached(image.data))
   return [text, ...prints].join("\u0000")
+}
+
+export interface TranscriptOptions {
+  /** Whether to include `<opencode-system>` blocks in the rendered seed (default `true`). */
+  readonly includeSystem?: boolean
+}
+
+/**
+ * Extracts and renders the system instructions for ACP `systemPrompt` delivery when the
+ * runtime advertises `sessionCapabilities.systemPrompt`, stripping files Vibe already
+ * loads (`AGENTS.md`). Returns `undefined` when nothing remains to send.
+ */
+export function systemInstructions(
+  prompt: LanguageModelV3Prompt,
+  sources?: InstructionSources,
+  note?: string,
+): string | undefined {
+  const parts: string[] = []
+  let hasSystem = false
+  for (const message of prompt) {
+    if (message.role !== "system") continue
+    hasSystem = true
+    const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n")
+    const forwarded = sources === undefined ? text : stripLoadedInstructions(text, sources)
+    const body = note === undefined ? forwarded : forwarded.length === 0 ? note : `${note}\n${forwarded}`
+    if (body.length === 0 && text.length !== 0) continue
+    if (body.length > 0) parts.push(body)
+  }
+  if (!hasSystem) return undefined
+  return parts.length === 0 ? undefined : parts.join("\n\n")
 }
 
 /**
@@ -202,13 +266,16 @@ export function transcript(
   prompt: LanguageModelV3Prompt,
   sources?: InstructionSources,
   note?: string,
+  options?: TranscriptOptions,
 ): Rendered {
+  const includeSystem = options?.includeSystem !== false
   const blocks: string[] = []
   const users: string[] = []
   const userImages: Array<ReadonlyArray<ImageBlock>> = []
   const keys: string[] = []
   for (const message of prompt) {
     if (message.role === "system") {
+      if (!includeSystem) continue
       const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n")
       const forwarded = sources === undefined ? text : stripLoadedInstructions(text, sources)
       const body = note === undefined ? forwarded : forwarded.length === 0 ? note : `${note}\n${forwarded}`
@@ -221,13 +288,13 @@ export function transcript(
     }
     const lines = textOf(message.content)
     if (lines.length === 0) continue
-    blocks.push(block(message.role, lines))
+    const rendered = block(message.role, lines)
+    blocks.push(rendered)
     if (message.role === "user") {
-      const text = block("user", lines)
       const images = imagesOf(message.content)
-      users.push(text)
+      users.push(rendered)
       userImages.push(images)
-      keys.push(keyOf(text, images))
+      keys.push(keyOf(rendered, images))
     }
   }
   return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users, userImages, keys }

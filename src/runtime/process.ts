@@ -67,6 +67,33 @@ export class ContainmentError extends Error {
   }
 }
 
+function killTreeNow(child: ChildProcess, job?: Job): void {
+  if (job) {
+    job.close()
+    return
+  }
+  const pid = child.pid
+  if (pid === undefined) return
+  killUncontainedTree(pid, child)
+}
+
+/** Immediately terminates an uncontained child tree (POSIX group or Windows `taskkill`). */
+export function killUncontainedTree(pid: number, child?: ChildProcess): void {
+  if (process.platform === "win32") {
+    try {
+      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" })
+    } catch {
+      if (child) killRoot(child)
+    }
+    return
+  }
+  try {
+    process.kill(-pid, "SIGKILL")
+  } catch {
+    // Already gone.
+  }
+}
+
 function installExitHook() {
   if (exitHook) return
   exitHook = true
@@ -74,17 +101,7 @@ function installExitHook() {
     // Last resort, with no event loop left to await anything: closing a job
     // terminates its tree in the kernel, which needs no helper process.
     for (const [child, entry] of registry) {
-      if (entry.job) {
-        entry.job.close()
-        continue
-      }
-      const pid = child.pid
-      if (pid === undefined) continue
-      try {
-        process.kill(-pid, "SIGKILL")
-      } catch {
-        // Already gone.
-      }
+      killTreeNow(child, entry.job)
     }
   })
 }
@@ -155,11 +172,10 @@ export interface Spawned {
 }
 
 /**
- * Starts the child and takes ownership of its tree before returning. On Windows
- * the child is assigned to its own Job Object; when that containment is
- * unavailable (no Bun FFI, or a parent job refuses nesting) the child is
- * registered uncontained (no job) and returned — only a spawn failure itself
- * throws. `ContainmentError` is kept for API compatibility.
+ * Starts the child and takes ownership of its tree before returning. On Windows,
+ * Bun hosts contain the child in a Job Object and fail closed with
+ * `ContainmentError` if containment is unavailable; non-Bun hosts (Node/Electron)
+ * fall back to an uncontained registration and stop the tree with `taskkill`.
  */
 export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
   const child = nodeSpawn(input.binary, [...(input.args ?? [])], {
@@ -181,6 +197,7 @@ export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
   const hasSeam = seam.contain !== undefined
   const factory = seam.contain === null ? undefined : (seam.contain ?? contain)
   let job: Job | undefined
+  let containError: unknown
   try {
     job = factory?.(child.pid)
   } catch (error) {
@@ -190,6 +207,7 @@ export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
         cause: error,
       })
     }
+    containError = error
     // Node/Electron fallback: Bun FFI unavailable or parent job forbids nesting.
     job = undefined
   }
@@ -200,6 +218,7 @@ export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
         "vibe-agent: this build cannot contain a Vibe child in a Windows Job Object " +
           "(Bun FFI, CreateJobObjectW or AssignProcessToJobObject failed, or a parent job refuses nesting), " +
           "so the provider refuses to run",
+        containError === undefined ? undefined : { cause: containError },
       )
     }
     // Non-Bun host fallback (Node/Electron): run uncontained rather than refusing.
@@ -245,11 +264,16 @@ class Budget {
   }
 }
 
-async function posix(child: ChildProcess, pid: number, budget: Budget): Promise<Teardown> {
-  const exited = new Promise<void>((resolve) => {
+/** Resolves once `child` exits, or immediately if it has already terminated. */
+function waitExit(child: ChildProcess): Promise<void> {
+  return new Promise<void>((resolve) => {
     if (child.exitCode !== null || child.signalCode !== null) return resolve()
     child.once("exit", () => resolve())
   })
+}
+
+async function posix(child: ChildProcess, pid: number, budget: Budget): Promise<Teardown> {
+  const exited = waitExit(child)
   try {
     // The child was spawned detached, so its pid is its process group id; the
     // group is signalled even when the root itself already exited.
@@ -355,10 +379,7 @@ async function teardown(child: ChildProcess, grace: number): Promise<Teardown> {
  * from the `taskkill` status.
  */
 async function windowsUncontained(child: ChildProcess, pid: number, budget: Budget): Promise<Teardown> {
-  const exited = new Promise<void>((resolve) => {
-    if (child.exitCode !== null || child.signalCode !== null) return resolve()
-    child.once("exit", () => resolve())
-  })
+  const exited = waitExit(child)
   try {
     spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" })
   } catch {

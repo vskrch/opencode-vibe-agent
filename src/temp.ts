@@ -29,6 +29,12 @@ export const LEGACY_SCRATCH = "vibe-agent-discovery-"
 
 /** How many times one removal is attempted before the failure is reported. */
 const ATTEMPTS = 5
+/** Async scratch cleanup attempts when a child is still releasing its cwd lock. */
+const ASYNC_ATTEMPTS = 25
+/** Delay between async scratch cleanup retries (yields to the event loop). */
+const ASYNC_DELAY_MS = 200
+/** Errno codes indicating a transient directory lock (Windows `uv`/python child exit). */
+const TRANSIENT_RM_CODES = new Set(["EBUSY", "EPERM", "ENOTEMPTY", "EACCES"])
 
 /** Where the discovery scratch area lives: one directory under the temp directory. */
 export function scratchParent(temp = tmpdir()): string {
@@ -52,6 +58,33 @@ export function rmWithRetry(path: string, attempts = ATTEMPTS): void {
     } catch (error) {
       if (attempt + 1 >= attempts) throw error
       pause(50 * 2 ** attempt)
+    }
+  }
+}
+
+/**
+ * Removes a directory tree asynchronously, retrying without blocking the host event loop
+ * while a just-stopped child releases its cwd lock (Windows `EBUSY` on `uv` launchers).
+ * Non-transient errors fail immediately rather than waiting out the retry budget.
+ */
+export async function rmWithRetryAsync(
+  path: string,
+  attempts = ASYNC_ATTEMPTS,
+  delayMs = ASYNC_DELAY_MS,
+): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      rmSync(path, { recursive: true, force: true })
+      return
+    } catch (error) {
+      // SAFETY: `rmSync` throws Node `ErrnoException` values whose `code` identifies lock errors.
+      const code = (error as { code?: unknown } | undefined)?.code
+      const transient = typeof code === "string" && TRANSIENT_RM_CODES.has(code)
+      if (!transient || attempt + 1 >= attempts) throw error
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, delayMs)
+        timer.unref?.()
+      })
     }
   }
 }

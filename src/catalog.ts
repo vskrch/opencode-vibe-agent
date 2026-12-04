@@ -16,7 +16,7 @@
 import { AcpClient, levelId, type ConfigOption } from "./acp/client.ts"
 import type { Limits } from "./model/limits.ts"
 import type { SpawnSeam, Teardown } from "./runtime/process.ts"
-import { createScratch, message, rmWithRetry } from "./temp.ts"
+import { createScratch, message, rmWithRetryAsync } from "./temp.ts"
 
 export interface CatalogModel {
   readonly id: string
@@ -73,7 +73,7 @@ export interface DiscoverInput {
    * How the scratch directory is discarded; the real one removes it. Injectable so
    * a removal that throws can be exercised, exactly as `seam` injects containment.
    */
-  readonly discard?: (path: string) => void
+  readonly discard?: (path: string) => void | Promise<void>
 }
 
 export class DiscoveryRefused extends Error {
@@ -90,7 +90,7 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
   // sweep is best effort either way and never withholds this catalogue.
   const scratch = createScratch()
   const cwd = scratch.dir
-  const discard = input.discard ?? rmWithRetry
+  const discard = input.discard ?? rmWithRetryAsync
   let failure: unknown
   let discovered: Discovery | undefined
   try {
@@ -102,7 +102,7 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
   // not replace a failure the request already had: both facts are kept.
   let removal: unknown
   try {
-    discard(cwd)
+    await discard(cwd)
   } catch (error) {
     removal = error
   }
@@ -182,8 +182,10 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
     const opened = await client.newSession(cwd)
     let options = opened.configOptions ?? []
     let models = selectValues(options, "model")
+    const sessionOnly = capabilities.sessionOnlyConfig ? { sessionOnly: true } : undefined
     // The first advertisement can predate the remote catalog; one write loads it.
-    const loaded = models.length === 0 ? undefined : await client.setConfigOption(opened.sessionId, "model", models[0]!)
+    const loaded =
+      models.length === 0 ? undefined : await client.setConfigOption(opened.sessionId, "model", models[0]!, sessionOnly)
     if (loaded) {
       options = loaded.configOptions ?? options
       const refreshed = selectValues(options, "model")
@@ -197,7 +199,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
       // switching is what is left for a runtime that names them nowhere else.
       const levels = levelsOf(current, id)
       if (levels === undefined && id !== currentModel(current)) {
-        const response = await client.setConfigOption(opened.sessionId, "model", id)
+        const response = await client.setConfigOption(opened.sessionId, "model", id, sessionOnly)
         current = response.configOptions ?? current
       }
       const name = optionValueName(current, "model", id) ?? id

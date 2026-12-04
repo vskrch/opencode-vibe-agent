@@ -32,6 +32,7 @@ import {
   createScratch,
   LEGACY_SCRATCH,
   rmWithRetry,
+  rmWithRetryAsync,
   SCRATCH_PARENT,
   SCRATCH_TTL_MS,
   scratchParent,
@@ -345,6 +346,19 @@ describe("removing a directory a child still holds", () => {
       expect(existsSync(dir)).toBe(false)
     } finally {
       await exited
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  test("rmWithRetryAsync removes directories asynchronously without blocking", async () => {
+    const base = own()
+    const dir = join(base, "async-clean")
+    mkdirSync(dir)
+    writeFileSync(join(dir, "file.txt"), "ok", "utf8")
+    try {
+      await rmWithRetryAsync(dir)
+      expect(existsSync(dir)).toBe(false)
+    } finally {
       rmSync(base, { recursive: true, force: true })
     }
   })

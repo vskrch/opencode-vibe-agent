@@ -69,6 +69,7 @@ import {
   followUp,
   renderUser,
   seedEndsWith,
+  systemInstructions,
   transcript,
   type ImageBlock,
 } from "../model/prompt.ts"
@@ -628,6 +629,31 @@ function foreignOf(history: ReadonlyArray<HistoryMessage>): string[] {
   return ids
 }
 
+/**
+ * Foreign assistant ids visible before a fork boundary (§3.4). Walking the history up to
+ * the boundary user message prevents a child fork from carrying foreign assistant ids that
+ * only exist after the fork cut.
+ */
+function foreignBeforeBoundary(history: ReadonlyArray<HistoryMessage>, boundary: ForkBoundary): string[] {
+  const ids: string[] = []
+  let foundTarget = false
+  for (const message of history) {
+    if (message.type === "user") {
+      if (message.id === boundary.messageID) {
+        if (boundary.type === "before") break
+        foundTarget = true
+      } else if (foundTarget) {
+        break
+      }
+      continue
+    }
+    if (message.type === "assistant" && message.model?.providerID !== PROVIDER_ID) {
+      ids.push(message.id)
+    }
+  }
+  return ids
+}
+
 /** Whether every foreign assistant in `current` was part of what the Vibe session seeded. */
 function seededForeign(stored: ReadonlyArray<string> | undefined, current: ReadonlyArray<string>): boolean {
   if (current.length === 0) return true
@@ -826,7 +852,15 @@ export class Sessions {
    * child maps to the forked Vibe session on that request; a plugin restart in
    * between falls back to the ordinary lineage seed because this map is memory.
    */
-  private readonly pendingForks = new Map<string, { readonly vibeSessionId: string; readonly seen: Seen; readonly cwd: string }>()
+  private readonly pendingForks = new Map<
+    string,
+    {
+      readonly vibeSessionId: string
+      readonly seen: Seen
+      readonly cwd: string
+      readonly foreign?: ReadonlyArray<string>
+    }
+  >()
   /** A fork still resolving when its child's first request arrives. */
   private readonly forking = new Map<string, Promise<void>>()
   /**
@@ -1059,11 +1093,29 @@ export class Sessions {
         }
         const count = input.boundary.type === "through" ? index + 1 : index
         const seen = seenOf(context.slice(0, count).map((message) => message.key))
-        this.pendingForks.set(input.sessionID, {
-          vibeSessionId: forked.sessionId,
-          seen,
-          cwd: parent.cwd,
-        })
+        let foreign: ReadonlyArray<string> | undefined
+        if (parent.foreign !== undefined) {
+          try {
+            const history = await this.options.history(input.parentID)
+            const before = foreignBeforeBoundary(history, input.boundary)
+            const parentKnown = new Set(parent.foreign)
+            const kept = before.filter((id) => parentKnown.has(id))
+            foreign = kept
+          } catch {
+            // Unreadable history leaves `foreign` undefined so turn 1 checks safely.
+            foreign = undefined
+          }
+        }
+        const pendingFork: {
+          readonly vibeSessionId: string
+          readonly seen: Seen
+          readonly cwd: string
+          readonly foreign?: ReadonlyArray<string>
+        } =
+          foreign === undefined
+            ? { vibeSessionId: forked.sessionId, seen, cwd: parent.cwd }
+            : { vibeSessionId: forked.sessionId, seen, cwd: parent.cwd, foreign }
+        this.pendingForks.set(input.sessionID, pendingFork)
         this.note("session.forked", {
           sessionID: input.sessionID,
           parentID: input.parentID,
@@ -1162,6 +1214,17 @@ export class Sessions {
       if (messageId === undefined) return
       await reopened.rewindTo(entry.vibeSessionId, messageId, false)
       entry.seen = seenOf(context.slice(0, index).map((message) => message.key))
+      if (index === 0) {
+        entry.foreign = undefined
+      } else if (entry.foreign !== undefined) {
+        try {
+          const remaining = new Set(foreignOf(await this.options.history(sessionID)))
+          const kept = entry.foreign.filter((id) => remaining.has(id))
+          entry.foreign = kept.length === 0 ? undefined : kept
+        } catch {
+          // Best effort: if history cannot be read here, turn() reads and enforces it.
+        }
+      }
       entry.messages = undefined
       // The replay above already opened the shortened session on this child;
       // keeping its options lets the next turn reuse that one wrapper instead
@@ -1289,6 +1352,7 @@ export class Sessions {
       if (pending.cwd === cwd) {
         entry.vibeSessionId = pending.vibeSessionId
         entry.seen = pending.seen
+        entry.foreign = pending.foreign === undefined || pending.foreign.length === 0 ? undefined : [...pending.foreign]
         entry.messages = undefined
         entry.options = undefined
         entry.pinned = undefined
@@ -1799,7 +1863,15 @@ export class Sessions {
       // aborted turn never spawns, so the wait is followed by a fresh check.
       if (live.fenced.value) throw cancelled()
       const client = await this.connection(entry, live)
-      const opened = await this.open(client, entry, live)
+      const buildSystemPrompt = client.capabilities.systemPrompt
+        ? () =>
+            systemInstructions(
+              input.prompt,
+              instructionSources(this.options.launcher.env, entry.cwd, entry.trust),
+              this.seedNote(),
+            )
+        : undefined
+      const opened = await this.open(client, entry, live, buildSystemPrompt)
       // A row storage still marks in flight is reconciled against the replay this
       // very load carried, before any setting is written and before anything is sent.
       if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
@@ -1812,7 +1884,11 @@ export class Sessions {
       // the delivered count after that plan was made.
       const delivered = entry.seen?.count ?? 0
       const undelivered = plan.all.slice(delivered)
-      const text = plan.seedSession ? plan.seed() : followUp(undelivered)
+      const text = plan.seedSession
+        ? client.capabilities.systemPrompt
+          ? transcript(input.prompt, undefined, undefined, { includeSystem: false }).seed
+          : plan.seed()
+        : followUp(undelivered)
       // The images of exactly the messages this prompt delivers, and only when the
       // runtime advertised that it takes them (ARCHITECTURE §3.2). It is the same
       // slice as the text above: a new session carries the images of the messages that
@@ -2083,7 +2159,7 @@ export class Sessions {
     // child: without this check the replacement would spawn and wait on a handshake
     // for a turn nobody is waiting for. Nothing starts or is reused past a fence.
     if (live.fenced.value) throw cancelled()
-    return this.ensureClient(entry)
+    return this.ensureClient(entry, live)
   }
 
   /**
@@ -2091,7 +2167,7 @@ export class Sessions {
    * need one without a turn (they run from an event), so the spawn lives here
    * rather than in `connection`; the turn path still owns its fence check.
    */
-  private async ensureClient(entry: Entry): Promise<AcpClient> {
+  private async ensureClient(entry: Entry, live?: Live): Promise<AcpClient> {
     const existing = entry.child
     if (existing) return existing
     if (entry.closing) await entry.closing
@@ -2106,8 +2182,10 @@ export class Sessions {
     if (this.disposed || this.closed.has(entry.sessionID)) throw new Refused("vibe-agent: the session is closed")
     // A spare warmed for this very directory is this entry's child, already contained
     // and already initializing: adopting it is what the pre-start is for (§3.1).
-    const adopted = await this.adopt(entry, live)
-    if (adopted !== undefined) return adopted
+    if (live !== undefined) {
+      const adopted = await this.adopt(entry, live)
+      if (adopted !== undefined) return adopted
+    }
     const client = AcpClient.start({
       binary: launcher.binary,
       args: launcher.args,
@@ -2303,7 +2381,12 @@ export class Sessions {
    * `session/load` for one it has (ARCHITECTURE §3.1). The replay a load carries is
    * suppressed; its cumulative usage becomes the baseline (§3.6).
    */
-  private async open(client: AcpClient, entry: Entry, live: Live): Promise<SessionResponse> {
+  private async open(
+    client: AcpClient,
+    entry: Entry,
+    live: Live,
+    buildSystemPrompt?: () => string | undefined,
+  ): Promise<SessionResponse> {
     // Already open in this child: a later turn reuses it as it is (§3.1). A session
     // whose marker still has to be settled is the exception — that needs the replay, so
     // it is reopened rather than trusted, exactly as a restarted host would find it.
@@ -2311,11 +2394,15 @@ export class Sessions {
       this.note("session.reused", { sessionID: entry.sessionID })
       return { sessionId: entry.vibeSessionId, configOptions: entry.options ?? [] }
     }
+    const toSystemParam = (text: string | undefined) =>
+      text !== undefined && text.length > 0 ? { append: text } : undefined
+    const sysBefore = buildSystemPrompt?.()
+    const sys = toSystemParam(sysBefore)
+    const servers = this.bridge?.servers(entry.sessionID) ?? []
     if (entry.vibeSessionId === undefined) {
       // The host-tool bridge is declared here when the option is on; otherwise
       // the wire is exactly what it always was: `mcpServers: []`.
-      const servers = this.bridge?.servers(entry.sessionID) ?? []
-      const created = await client.newSession(entry.cwd, servers)
+      const created = await client.newSession(entry.cwd, servers, sys)
       this.trust(entry, created)
       entry.vibeSessionId = created.sessionId
       // A new session has consumed nothing and accepted nothing: those are known
@@ -2324,8 +2411,17 @@ export class Sessions {
       entry.baseline = { input: 0, cached: 0, output: 0 }
       entry.messages = 0
       entry.options = created.configOptions ?? []
+      // If trust just became known (`trusted`) and stripped `<cwd>/AGENTS.md` from the
+      // rendered system prompt, update Vibe's open options via `session/load` on the
+      // empty session so the duplicate file is not kept for the whole session lifetime.
+      const sysAfter = buildSystemPrompt?.()
+      if (buildSystemPrompt !== undefined && sysAfter !== sysBefore) {
+        const updated = await client.loadSession(created.sessionId, entry.cwd, servers, toSystemParam(sysAfter))
+        this.trust(entry, updated)
+        entry.options = updated.configOptions ?? entry.options
+      }
       this.note("session.created", { sessionID: entry.sessionID })
-      return created
+      return { ...created, configOptions: entry.options }
     }
     const sessionId = entry.vibeSessionId
     entry.loading = true
@@ -2339,10 +2435,18 @@ export class Sessions {
     // into this snapshot: nothing here is a write this child has made (§3.2).
     entry.pinned = undefined
     try {
-      const loaded = await client.loadSession(sessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
+      let loaded = await client.loadSession(sessionId, entry.cwd, servers, sys)
       // The latest answer is the word, whether or not it reports anything: a load that
       // carries no `_meta` clears a status an earlier answer gave (§3.2).
       this.trust(entry, loaded)
+      const sysAfter = buildSystemPrompt?.()
+      if (buildSystemPrompt !== undefined && sysAfter !== sysBefore) {
+        entry.replayed = []
+        entry.replayedIds = []
+        entry.replayId = undefined
+        loaded = await client.loadSession(sessionId, entry.cwd, servers, toSystemParam(sysAfter))
+        this.trust(entry, loaded)
+      }
       entry.options = loaded.configOptions ?? []
       // The whole history is replayed, one user message per accepted prompt, so it is
       // also the count — the only place a row written before the count was kept can
@@ -2368,6 +2472,7 @@ export class Sessions {
     entry.seen = undefined
     entry.messages = undefined
     entry.foreign = undefined
+    entry.trust = undefined
     try {
       await this.options.store.remove(STORAGE_SESSION + entry.sessionID)
     } catch (error) {
@@ -2481,7 +2586,14 @@ export class Sessions {
     if (live.fenced.value) throw cancelled()
     let response
     try {
-      response = await client.setConfigOption(entry.vibeSessionId ?? "", configId, value)
+      const sessionOnly =
+        client.capabilities.sessionOnlyConfig && configId !== "mode"
+      response = await client.setConfigOption(
+        entry.vibeSessionId ?? "",
+        configId,
+        value,
+        sessionOnly ? { sessionOnly: true } : undefined,
+      )
     } catch (error) {
       if (live.fenced.value) throw cancelled()
       throw new Refused(
@@ -2854,8 +2966,18 @@ export class Sessions {
         isError: true,
       })
     }
-    live.emit({ type: "usage", usage })
-    live.emit({ type: "finish", reason: finishReason(response.stopReason), raw: response.stopReason })
+    const usageEvent: TurnEvent =
+      live.context === undefined ? { type: "usage", usage } : { type: "usage", usage, contextTokens: live.context }
+    live.emit(usageEvent)
+    this.emitFinish(live, finishReason(response.stopReason), response.stopReason)
+  }
+
+  private emitFinish(live: Live, reason: ReturnType<typeof finishReason>, raw: string | undefined): void {
+    const finishEvent: TurnEvent =
+      live.context === undefined
+        ? { type: "finish", reason, raw }
+        : { type: "finish", reason, raw, contextTokens: live.context }
+    live.emit(finishEvent)
   }
 
   /**
@@ -2872,8 +2994,12 @@ export class Sessions {
     live.finished.value = true
     // What Vibe already counted is not lost because the turn ended early: the
     // counters the turn did report travel with its finish.
-    if (usage !== EMPTY_USAGE) live.emit({ type: "usage", usage })
-    live.emit({ type: "finish", reason: finishReason(reason), raw: reason })
+    if (usage !== EMPTY_USAGE) {
+      const usageEvent: TurnEvent =
+        live.context === undefined ? { type: "usage", usage } : { type: "usage", usage, contextTokens: live.context }
+      live.emit(usageEvent)
+    }
+    this.emitFinish(live, finishReason(reason), reason)
   }
 
   // --------------------------------------------------------------- permissions
@@ -3142,7 +3268,7 @@ export class Sessions {
     const usage = lastCallUsage(live.usage, live.before, live.context, entry.baseline)
     if (usage !== undefined) live.emit({ type: "usage", usage })
     entry.baseline = carryCounters(live.usage, entry.baseline)
-    live.emit({ type: "finish", reason: "tool-calls", raw: "tool-calls" })
+    this.emitFinish(live, "tool-calls", "tool-calls")
     this.note("park.injected", { sessionID, toolCallId: park.toolCallId, tool: call.tool, rpcId: call.rpcId })
   }
 

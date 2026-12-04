@@ -13,7 +13,7 @@
 
 import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
-import { followUp, transcript } from "../src/model/prompt.ts"
+import { followUp, systemInstructions, transcript } from "../src/model/prompt.ts"
 
 /** A request of plain user messages, as OpenCode sends one. */
 function users(...texts: string[]): LanguageModelV3Prompt {
@@ -121,5 +121,18 @@ describe("the note a seed opens with", () => {
         "\n",
       ),
     )
+  })
+
+  test("systemInstructions extracts system text and includeSystem: false keeps user blocks and lineage keys intact", () => {
+    const extracted = systemInstructions(prompt, undefined, NOTE)
+    expect(extracted).toBe(`${NOTE}\nYou are OpenCode.`)
+    expect(systemInstructions([{ role: "user", content: [{ type: "text", text: "hi" }] }], undefined, NOTE)).toBeUndefined()
+    expect(systemInstructions([{ role: "system", content: "" }], undefined, NOTE)).toBe(NOTE)
+    const bare = transcript(prompt)
+    const stripped = transcript(prompt, undefined, undefined, { includeSystem: false })
+    expect(stripped.keys).toEqual(bare.keys)
+    expect(stripped.users).toEqual(bare.users)
+    expect(stripped.seed).not.toContain("<opencode-system>")
+    expect(stripped.seed).toContain("<user>\nhello\n</user>")
   })
 })

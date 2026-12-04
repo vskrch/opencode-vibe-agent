@@ -30,8 +30,8 @@ policy of its own.
   `vibe-outdated`) whose reply is the command that fixes it. Keep this install your own: `uv tool install mistral-vibe`
   puts `vibe-acp` in `~/.local/bin`, and another application's managed copy is upgraded on that application's schedule.
 - **A Vibe subscription** with pay-as-you-go **disabled** — see [Sign in](#sign-in-once).
-- **Bun** on the host that runs OpenCode. The Windows containment path uses `bun:ffi` and fails closed when the runtime
-  cannot provide it.
+- **Bun** (recommended) on the host that runs OpenCode; Bun hosts contain Windows children in a Job Object and fail
+  closed if unavailable, while non-Bun hosts (Node/Electron) fall back to `taskkill` tree teardown.
 
 ## Install
 

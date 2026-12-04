@@ -8,23 +8,33 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- Native user questions: when the plugin can reach its own hosting OpenCode form service, it advertises ACP
-  `elicitation.form`, which enables Vibe's `ask_user_question`. The question is mapped to OpenCode's own question dock
-  (`session.form.create`), and the answer travels back as ACP content — no bridged MCP call and no 60 s bound. The
-  host's `question` tool is left unbridged while that surface exists; without it, `question` stays on the host-tool
-  bridge exactly as before. URL elicitation and free-text secrets are refused.
-- Native session branching: an OpenCode fork or revert at a Vibe prompt edge now uses `session/fork` or Vibe's
-  `rewind/to` extension instead of re-seeding a fresh session as text. OpenCode message ids come from the `context`
-  hook, Vibe journal ids from a `session/load` replay, and the existing lineage seed remains the fallback for boundaries
-  Vibe cannot name, runtimes without the methods, and failed branch requests.
+- Native user questions (`PVLPM/opencode-vibe-agent#10`): when the plugin can reach its own hosting OpenCode form
+  service, it advertises ACP `elicitation.form`, enabling Vibe's `ask_user_question` on OpenCode's form dock
+  (`session.form.create`) in both active and warmed spare children, while leaving `question` unbridged when that
+  surface exists.
+- Native session branching (`PVLPM/opencode-vibe-agent#7`): OpenCode forks and reverts at Vibe prompt edges now use
+  `session/fork` or `rewind/to`, preserving `foreign` history across forks and pruning `entry.foreign` past revert
+  boundaries (`applyRevert` + `foreignBeforeBoundary`).
+- Upstream ACP protocol hooks & token telemetry (`anomalyco/opencode#67166`, `mistralai/mistral-vibe#1703`,
+  `mistralai/mistral-vibe#1704`): parses and uses `systemPrompt` capability (avoiding redundant inline system prompt
+  re-injection where supported) and `sessionOnlyConfig` capability, and emits `providerMetadata[PROVIDER_ID].contextTokens`
+  on finish.
+
+### Changed
+
+- Prompt & image hashing optimizations: added a bounded 128-entry LRU `imageHashCache` for base64 SHA-256 digests and
+  consolidated transcript formatting to a single pass (`src/model/prompt.ts`).
+- Removed duplicate `context` session hook registration in `src/plugin.ts`.
 
 ### Fixed
 
-- A Vibe session that existed before another provider answered in the same OpenCode session no longer keeps only the
-  user messages. The registry reads the visible history, and an assistant message whose `model.providerID` is not
-  `vibe-agent` reseeds the Vibe session with the whole visible conversation, including assistant text, tool calls and
-  tool results. Seeded foreign assistant ids are persisted in the session row, so a plugin restart continues normally
-  and a normal Vibe-only turn does not reseed.
+- Non-blocking transient lock retries (`opencode-vibe-agent#1`): `rmWithRetryAsync()` replaces synchronous spin waits
+  and retries only transient filesystem lock codes (`EBUSY`, `EPERM`, `ENOTEMPTY`, `EACCES`) during discovery cleanup.
+- Multi-provider session history (`PVLPM/opencode-vibe-agent#5`): detects non-`vibe-agent` assistant messages in visible
+  history, persists seeded foreign IDs, and reseeds full visible transcripts across provider switches.
+- Process containment & Node strip-safe TS (`PVLPM/opencode-vibe-agent#8`, `#12`): preserves fail-closed `ContainmentError`
+  when `seam.contain` refuses while keeping `windowsUncontained` fallback for non-Bun Node/Electron hosts, and extracts
+  `waitExit()` to satisfy `jscpd`.
 
 ## [0.3.1] — 2026-12-04
 

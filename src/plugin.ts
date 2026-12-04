@@ -289,23 +289,6 @@ export default Plugin.define({
       // an effect whose result never arrived (§3.5).
       yield* ctx.session.hook("retry", vetRetry(), { providerID: PROVIDER_ID })
 
-      // OpenCode's own user-message ids, for native fork/rewind. This runs with
-      // or without the host-tool bridge: a branch anchor is not a tool.
-      yield* ctx.session.hook(
-        "context",
-        (event) =>
-          Effect.sync(() => {
-            sessions.observeContext(event.sessionID, event.messages)
-            if (!hostBridge) return
-            const ids = sessions.wakeIdsFor(
-              event.sessionID,
-              event.messages.map((message) => message.id),
-            )
-            if (ids.length > 0) event.options[WAKE_CHANNEL] = { notifications: ids }
-          }),
-        { providerID: PROVIDER_ID },
-      )
-
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({ types: ["session.deleted"] })

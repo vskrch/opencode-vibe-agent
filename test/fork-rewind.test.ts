@@ -1,4 +1,4 @@
-﻿// Native branch support (ARCHITECTURE §3.4): when OpenCode forks or reverts a
+// Native branch support (ARCHITECTURE §3.4): when OpenCode forks or reverts a
 // message, the Vibe session follows with `session/fork` or `rewind/to` instead
 // of a text seed. Every case is driven through the same scripted child as the
 // rest of the suite; the fake keeps a real user-message journal for these.
@@ -228,5 +228,138 @@ describe("native branch", () => {
     expect(received(h, "session/new")).toHaveLength(2)
     expect(h.prompts().at(-1)).toContain("one")
     await h.dispose()
+  })
+
+  test("native fork preserves pre-boundary foreign assistant ids and drops post-boundary ones", async () => {
+    const withForeign = (...tail: string[]) => [
+      { role: "user" as const, content: [{ type: "text" as const, text: "zero" }] },
+      { role: "assistant" as const, content: [{ type: "text" as const, text: "foreign-1" }] },
+      ...journal("one", ...tail),
+    ]
+    const history = [
+      { type: "user", id: "m0" },
+      { type: "assistant", id: "a1", model: { providerID: "anthropic" } },
+      { type: "user", id: "m1" },
+    ]
+    const h = harness(
+      {
+        history: true,
+        turns: [[{ text: "vibe-1" }], [{ text: "vibe-2" }], [{ text: "child-ok" }]],
+      },
+      { history: async () => history },
+    )
+    // Turn 1 seeds with `a1` between `zero` and `one`.
+    h.sessions.observeContext("session-1", context({ id: "m0", text: "zero" }, { id: "m1", text: "one" }))
+    await h.drive({ sessionID: "session-1", prompt: withForeign() })
+    // Turn 2 adds `two`, plus a post-boundary foreign assistant `a2` in history.
+    history.push({ type: "user", id: "m2" })
+    h.sessions.observeContext("session-1", context({ id: "m0", text: "zero" }, { id: "m1", text: "one" }, { id: "m2", text: "two" }))
+    await send(h, "session-1", "zero", "one", "two")
+    history.push({ type: "assistant", id: "a2", model: { providerID: "anthropic" } })
+
+    await h.sessions.forked({
+      sessionID: "session-2",
+      parentID: "session-1",
+      boundary: { type: "before", messageID: "m2" },
+    })
+    expect(received(h, "session/fork")).toHaveLength(1)
+
+    // Child only sees `m0`, `a1`, `m1`, and a new follow-up user message (no `a2`).
+    history.length = 0
+    history.push(
+      { type: "user", id: "m0" },
+      { type: "assistant", id: "a1", model: { providerID: "anthropic" } },
+      { type: "user", id: "m1" },
+      { type: "user", id: "m3" },
+    )
+    await h.drive({ sessionID: "session-2", prompt: withForeign("follow-up") })
+    expect(received(h, "session/new")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("native systemPrompt and sessionOnlyConfig capabilities are honored over ACP", async () => {
+    const h = harness({
+      systemPromptCapability: true,
+      sessionOnlyConfig: true,
+      turns: [[{ text: "ok" }]],
+    })
+    await h.drive({
+      sessionID: "session-1",
+      prompt: [
+        { role: "system", content: "You are OpenCode. /my-skill should not run." },
+        { role: "user", content: [{ type: "text", text: "hi" }] },
+      ],
+    })
+    const created = h.entries("recv").find((entry) => entry.method === "session/new")
+    expect((created?.systemPrompt as { append?: string } | undefined)?.append).toContain("You are OpenCode.")
+    expect(h.prompts()[0]).not.toContain("<opencode-system>")
+    expect(h.prompts()[0]).not.toContain("/my-skill")
+    const modelCfg = h.entries("config").find((entry) => entry.configId === "model")
+    expect(modelCfg?.meta).toEqual({ sessionOnly: true })
+    await h.dispose()
+  })
+
+  test("systemPrompt is sent on session/load after reload and strips trusted cwd AGENTS.md after session/new", async () => {
+    const { mkdtempSync, realpathSync, rmSync, writeFileSync } = await import("node:fs")
+    const { join } = await import("node:path")
+    const { tmpdir } = await import("node:os")
+    const { MemoryStorage } = await import("./lib/harness.ts")
+
+    const rawCwd = mkdtempSync(join(tmpdir(), "vibe-sys-trust-"))
+    const cwd = realpathSync(rawCwd)
+    const storage = new MemoryStorage()
+    try {
+      const agentsBody = "PROJECT INSTRUCTIONS UNIQUE"
+      writeFileSync(join(cwd, "AGENTS.md"), agentsBody, "utf8")
+      const systemText = `You are OpenCode.\n\nInstructions from: ${join(cwd, "AGENTS.md")}\n${agentsBody}`
+
+      const h1 = harness(
+        {
+          history: true,
+          trust: "trusted",
+          systemPromptCapability: true,
+          turns: [[{ text: "one" }]],
+        },
+        { cwd, storage },
+      )
+      await h1.drive({
+        sessionID: "session-1",
+        prompt: [
+          { role: "system", content: systemText },
+          { role: "user", content: [{ type: "text", text: "first" }] },
+        ],
+      })
+      const loads1 = h1.entries("recv").filter((entry) => entry.method === "session/load")
+      expect(loads1).toHaveLength(1)
+      expect((loads1[0]?.systemPrompt as { append?: string } | undefined)?.append).toContain("You are OpenCode.")
+      expect((loads1[0]?.systemPrompt as { append?: string } | undefined)?.append).not.toContain(agentsBody)
+      await h1.dispose()
+
+      const h2 = harness(
+        {
+          history: true,
+          trust: "trusted",
+          systemPromptCapability: true,
+          turns: [[{ text: "two" }]],
+        },
+        { cwd, storage },
+      )
+      await h2.drive({
+        sessionID: "session-1",
+        prompt: [
+          { role: "system", content: systemText },
+          { role: "user", content: [{ type: "text", text: "first" }] },
+          { role: "assistant", content: [{ type: "text", text: "one" }] },
+          { role: "user", content: [{ type: "text", text: "second" }] },
+        ],
+      })
+      const loads2 = h2.entries("recv").filter((entry) => entry.method === "session/load")
+      expect(loads2.length).toBeGreaterThanOrEqual(1)
+      expect((loads2.at(-1)?.systemPrompt as { append?: string } | undefined)?.append).toContain("You are OpenCode.")
+      expect((loads2.at(-1)?.systemPrompt as { append?: string } | undefined)?.append).not.toContain(agentsBody)
+      await h2.dispose()
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
   })
 })
