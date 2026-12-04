@@ -13,6 +13,7 @@ import { join } from "node:path"
 import { AGENT_HEADER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
 import { NOTICE, followUp, transcript } from "../src/model/prompt.ts"
 import { finishReason, type FinishReason } from "../src/model/convert.ts"
+import type { HistoryMessage } from "../src/acp/sessions.ts"
 import { VibeLanguageModel } from "../src/model/language-model.ts"
 import { running } from "../src/runtime/process.ts"
 import { register, retire } from "../src/runtime/router.ts"
@@ -1272,6 +1273,7 @@ describe("A7 lineage", () => {
   })
 })
 
+<<<<<<< HEAD
 describe("retry notices", () => {
   test("a retrying turn shows Vibe's notice as a text part of that turn", async () => {
     // `_session/retrying` is an extension notification (`vibe/acp/agent.py:478-481,905-914`)
@@ -1307,6 +1309,154 @@ describe("retry notices", () => {
     // The turn's own answer is all that is left, unchanged.
     expect(text(result.parts)).toContain("answer")
     await h.dispose()
+  })
+})
+
+type AssistantTurn = Extract<LanguageModelV3Prompt[number], { role: "assistant" }>
+
+/** One assistant history row another provider produced, as `ctx.session.context` reports it. */
+function assistantInfo(id: string, providerID = "deepseek-v4.1-flash"): HistoryMessage {
+  return { type: "assistant", id, model: { providerID } }
+}
+
+/** An answer as OpenCode replays it into a provider prompt. */
+function answer(text: string): AssistantTurn {
+  return { role: "assistant", content: [{ type: "text", text }] }
+}
+
+/** One assistant round with the tool call and result Vibe never received. */
+function foreignRound(text: string, call = "call-1"): AssistantTurn {
+  return {
+    role: "assistant",
+    content: [
+      { type: "text", text },
+      { type: "tool-call", toolCallId: call, toolName: "read_file", input: { filePath: "a.txt" } },
+      { type: "tool-result", toolCallId: call, toolName: "read_file", output: { type: "text", value: "file contents" } },
+    ],
+  }
+}
+
+describe("A7 foreign provider history", () => {
+  const ROW = STORAGE_SESSION + "session-1"
+
+  test("a foreign assistant added to a seeded session restarts and seeds its tool round", async () => {
+    const history: HistoryMessage[] = [{ type: "user", id: "u1" }]
+    const h = harness(
+      { turns: [[{ text: "first" }], [{ text: "second" }], [{ text: "third" }]] },
+      { history: async () => history },
+    )
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    history.push(assistantInfo("a1"))
+    const prompt = [
+      ...userPrompt("one"),
+      foreignRound("The number is 4729."),
+      ...userPrompt("What number did you pick?"),
+    ]
+    const result = await driveTurn(h.sessions, { prompt })
+
+    expect(text(result)).toContain("second")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+    const seed = h.prompts()[1]!
+    expect(seed).toContain("<assistant>")
+    expect(seed).toContain("The number is 4729.")
+    expect(seed).toContain('<tool-call id="call-1" name="read_file">')
+    expect(seed).toContain('<tool-result id="call-1" name="read_file">')
+    expect(seed).toContain("file contents")
+    expect(occurrences(seed, "<user>")).toBe(2)
+    expect(h.storage.values.get(ROW)).toMatchObject({ seen: { count: 2 }, foreign: ["a1"] })
+
+    // The turn after the reseed is a continuation: no second seed, and no assistant
+    // history in the prompt at all.
+    history.push({ type: "user", id: "u2" }, assistantInfo("a2", "vibe-agent"))
+    const next = [...prompt, answer("second"), ...userPrompt("and now?")]
+    await driveTurn(h.sessions, { prompt: next })
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+    const follow = h.prompts()[2]!
+    expect(follow).toContain("and now?")
+    expect(follow).not.toContain("The number is 4729.")
+    expect(follow).not.toContain("<opencode-transcript>")
+    expect(h.storage.values.get(ROW)).toMatchObject({ seen: { count: 3 }, foreign: ["a1"] })
+    await h.dispose()
+  })
+
+  test("a Vibe assistant in the history does not reseed", async () => {
+    const history: HistoryMessage[] = [{ type: "user", id: "u1" }]
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { history: async () => history })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    history.push({ type: "user", id: "u2" }, assistantInfo("a1", "vibe-agent"))
+    await driveTurn(h.sessions, {
+      prompt: [...userPrompt("one"), answer("a vibe answer"), ...userPrompt("two")],
+    })
+
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    const second = h.prompts()[1]!
+    expect(second).toContain("two")
+    expect(second).not.toContain("a vibe answer")
+    expect(h.storage.values.get(ROW)).toMatchObject({ seen: { count: 2 } })
+    expect((h.storage.values.get(ROW) as { foreign?: unknown }).foreign).toBeUndefined()
+    await h.dispose()
+  })
+
+  test("a first seed that already carries foreign history records it", async () => {
+    const history: HistoryMessage[] = [{ type: "user", id: "u1" }, assistantInfo("a1")]
+    const h = harness({ turns: [[{ text: "first" }], [{ text: "second" }]] }, { history: async () => history })
+    const prompt = [...userPrompt("one"), foreignRound("a fact only in the answer"), ...userPrompt("two")]
+    await driveTurn(h.sessions, { prompt })
+
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    expect(h.prompts()[0]).toContain("a fact only in the answer")
+    expect(h.storage.values.get(ROW)).toMatchObject({ seen: { count: 2 }, foreign: ["a1"] })
+
+    history.push({ type: "user", id: "u3" }, assistantInfo("a2", "vibe-agent"))
+    await driveTurn(h.sessions, { prompt: [...prompt, answer("first"), ...userPrompt("three")] })
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    expect(h.prompts()[1]).not.toContain("a fact only in the answer")
+    await h.dispose()
+  })
+
+  test("the foreign set survives a new Sessions and only a new id reseeds", async () => {
+    const history: HistoryMessage[] = [{ type: "user", id: "u1" }]
+    const first = harness(
+      { turns: [[{ text: "first" }], [{ text: "second" }]] },
+      { history: async () => history },
+    )
+    await driveTurn(first.sessions, { prompt: userPrompt("one") })
+    history.push(assistantInfo("a1"), { type: "user", id: "u2" })
+    const seeded = [...userPrompt("one"), foreignRound("fact one"), ...userPrompt("two")]
+    await driveTurn(first.sessions, { prompt: seeded })
+    await first.dispose()
+    expect((first.storage.values.get(ROW) as { foreign?: string[] }).foreign).toEqual(["a1"])
+
+    history.push(assistantInfo("a2", "vibe-agent"))
+    const revived = harness(
+      { turns: [[{ text: "third" }], [{ text: "fourth" }]] },
+      { storage: first.storage, history: async () => history },
+    )
+    // Same foreign set: a plugin restart reopens the simulated Vibe session and sends
+    // only the new user message.
+    const next = [...seeded, answer("second"), ...userPrompt("three")]
+    await driveTurn(revived.sessions, { prompt: next })
+    expect(revived.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    expect(revived.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(0)
+    expect(revived.prompts()[0]).not.toContain("fact one")
+    expect(revived.storage.values.get(ROW)).toMatchObject({ seen: { count: 3 }, foreign: ["a1"] })
+
+    // A second foreign answer is not in the stored set, so the next turn seeds again
+    // with every visible assistant, including the one from the first reseed.
+    history.push({ type: "user", id: "u3" }, assistantInfo("a3"))
+    await driveTurn(revived.sessions, {
+      prompt: [...next, foreignRound("fact two", "call-2"), ...userPrompt("four")],
+    })
+    expect(revived.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    const last = revived.prompts()[1]!
+    expect(last).toContain("fact one")
+    expect(last).toContain("fact two")
+    expect(occurrences(last, "<assistant>")).toBe(3)
+    expect(revived.storage.values.get(ROW)).toMatchObject({
+      seen: { count: 4 },
+      foreign: ["a1", "a3"],
+    })
+    await revived.dispose()
   })
 })
 

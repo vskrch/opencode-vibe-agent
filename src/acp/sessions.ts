@@ -19,6 +19,7 @@ import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provid
 import { Effect, Fiber } from "effect"
 import {
   NATIVE_TOOL_NAMES,
+  PROVIDER_ID,
   STORAGE_SESSION,
   TOOL_STEERS,
   UTILITY_SETTING,
@@ -116,6 +117,21 @@ export interface SessionStore {
 /** The session directory OpenCode reports, or a refusal. */
 export type DirectorySource = (sessionID: string) => Promise<string>
 
+/**
+ * The fields of one OpenCode session message this registry reads from
+ * `ctx.session.context` (§3.4). An assistant message carries the model that produced it,
+ * and one from another provider is history Vibe never saw even when the user messages
+ * still extend what it delivered.
+ */
+export interface HistoryMessage {
+  readonly id: string
+  readonly type: string
+  readonly model?: { readonly providerID: string }
+}
+
+/** The visible history of an OpenCode session, as the host reports it. */
+export type HistorySource = (sessionID: string) => Promise<ReadonlyArray<HistoryMessage>>
+
 export interface Launcher {
   readonly binary: string | undefined
   readonly args?: readonly string[]
@@ -131,6 +147,8 @@ export interface SessionOptions {
   readonly assert: Assert
   /** `ctx.session.get`'s location, read once per session (ARCHITECTURE §3.1). */
   readonly directory: DirectorySource
+  /** The session's visible history, read once per turn for foreign assistant messages (§3.4). */
+  readonly history: HistorySource
   /** Decision trace: used by tests and by the packaged gates, never for secrets. */
   readonly note?: (event: string, data?: Record<string, unknown>) => void
   /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
@@ -216,6 +234,12 @@ interface SessionRow {
   vibeSessionId: string
   seen?: Seen
   messages?: number
+  /**
+   * The assistant message ids from other providers already in this Vibe session's seed
+   * (§3.4). A new one means the visible history gained an answer or tool round Vibe
+   * never received, so the session must be seeded again.
+   */
+  foreign?: string[]
   wakes?: string[]
   pending?: string[]
   /** The request in flight, until a replay proves its delivery and the row settles. */
@@ -341,6 +365,11 @@ interface Entry {
   /** The persistent ACP session, reopened with `session/load` after a restart. */
   vibeSessionId?: string
   seen?: Seen
+  /**
+   * The foreign assistant message ids the current Vibe session was seeded with (§3.4).
+   * Present only when the history held at least one; an empty set is absent.
+   */
+  foreign?: string[]
   /** Cumulative counters as of `session/new` or `session/load` (ARCHITECTURE §3.6). */
   baseline?: Counts
   /** The model whose §5 gate passed on this ACP session. */
@@ -470,6 +499,8 @@ interface Plan {
    * before the session is open.
    */
   readonly seed: () => string
+  /** The foreign assistant ids the seed carries, recorded once Vibe accepts it. */
+  readonly foreign: ReadonlyArray<string>
   /** Every user message of this request, which becomes the new `seen`. */
   readonly all: ReadonlyArray<string>
   /** The images those messages carry, parallel to `all`. */
@@ -525,6 +556,30 @@ function extendsDelivered(seen: Seen | undefined, keys: ReadonlyArray<string>): 
   if (seen === undefined) return false
   if (keys.length < seen.count) return false
   return hash(keys.slice(0, seen.count)) === seen.hash
+}
+
+/**
+ * The assistant message ids another provider produced (§3.4), in history order. An
+ * assistant message carries its producing model, so this is the only signal that tells
+ * a Vibe-written answer from one Vibe has never seen — the user-message lineage cannot:
+ * a provider switch that adds an answer and a tool round leaves that sequence unchanged.
+ */
+function foreignOf(history: ReadonlyArray<HistoryMessage>): string[] {
+  const ids: string[] = []
+  for (const message of history) {
+    if (message.type !== "assistant") continue
+    if (message.model?.providerID === PROVIDER_ID) continue
+    ids.push(message.id)
+  }
+  return ids
+}
+
+/** Whether every foreign assistant in `current` was part of what the Vibe session seeded. */
+function seededForeign(stored: ReadonlyArray<string> | undefined, current: ReadonlyArray<string>): boolean {
+  if (current.length === 0) return true
+  if (stored === undefined) return false
+  const known = new Set(stored)
+  return current.every((id) => known.has(id))
 }
 
 /** Why a request was refused before it could act; every one is a fail-closed path. */
@@ -875,6 +930,11 @@ export class Sessions {
       entry.stale = CANNOT_RESUME
     }
     if (entry.stale !== undefined) throw new Refused(entry.stale)
+    // The provider that wrote each assistant message is not in the prompt's lineage
+    // keys, so the host's own history is read here: a new foreign answer or tool round
+    // means the Vibe session is missing history even when the user sequence extends
+    // (§3.4). A history this plugin cannot read is a refusal, never an assumed match.
+    const foreign = foreignOf(await this.visibleHistory(entry))
     // A background notification already delivered to Vibe is never delivered
     // again: the ledger is keyed on the notification id alone, never on child
     // session, state or text, so a second round of the same child is a new id
@@ -901,12 +961,18 @@ export class Sessions {
     // session may already hold, so that row keeps its own session and `confirm`
     // decides, after the replay, what was delivered.
     const unverified = entry.unverified !== undefined
-    const restart = !unverified && entry.vibeSessionId !== undefined && !extendsDelivered(entry.seen, visible.keys)
+    const fresh = !seededForeign(entry.foreign, foreign)
+    if (fresh) this.note("lineage.foreign", { sessionID, assistants: foreign.length })
+    const restart =
+      !unverified &&
+      entry.vibeSessionId !== undefined &&
+      (fresh || !extendsDelivered(entry.seen, visible.keys))
     const seedSession = !unverified && (entry.vibeSessionId === undefined || restart)
     const plan: Plan = {
       seedSession,
       restart,
       seed: () => transcript(input.prompt, sources(entry.trust), this.seedNote()).seed,
+      foreign,
       all: visible.users,
       images: visible.userImages,
       keys: visible.keys,
@@ -959,6 +1025,24 @@ export class Sessions {
     return created
   }
 
+  /**
+   * The session's visible history (§3.4), read from the host on every turn. The read
+   * is what distinguishes an assistant this Vibe session produced from one another
+   * provider did; without it the user-message lineage cannot see the difference. A
+   * failure refuses the request rather than assuming no foreign history, because that
+   * assumption is exactly the loss this check exists to prevent.
+   */
+  private async visibleHistory(entry: Entry): Promise<ReadonlyArray<HistoryMessage>> {
+    try {
+      return await this.options.history(entry.sessionID)
+    } catch (error) {
+      throw new Refused(
+        `vibe-agent: OpenCode's history for this session could not be read ` +
+          `(${sanitize(error, 300)}), so this request was refused before anything was sent.`,
+      )
+    }
+  }
+
   /** Reads the persisted mapping once per entry (ARCHITECTURE §3.1). */
   private async restore(entry: Entry): Promise<void> {
     if (entry.vibeSessionId !== undefined) return
@@ -987,6 +1071,10 @@ export class Sessions {
       }
       this.pendingWakes.set(entry.sessionID, set)
     }
+    // The foreign assistant ids this Vibe session already received (§3.4). A row
+    // written before they were kept has none, so the next turn seeds the history
+    // again instead of continuing on an answer the session never saw.
+    if (isStringArray(record.foreign) && record.foreign.length > 0) entry.foreign = [...record.foreign]
     if (isSeen(record.inflight)) {
       // The host died — or the write that closes the turn failed and so did its
       // invalidation — between Vibe accepting these messages and the count being
@@ -1055,6 +1143,7 @@ export class Sessions {
     const row: SessionRow = { vibeSessionId }
     if (seen !== undefined) row.seen = seen
     if (messages !== undefined) row.messages = messages
+    if (entry.foreign !== undefined) row.foreign = [...entry.foreign]
     if (entry.wakes !== undefined) row.wakes = [...entry.wakes]
     if (pending.length > 0) row.pending = [...pending]
     return row
@@ -1451,6 +1540,12 @@ export class Sessions {
       // taken back above accepted nothing, whatever the teardown made `accepted` say.
       const taken = live.accepted === true && !spent
       if (taken) this.commitWakes(entry, live)
+      // A seed carries every foreign assistant visible in the history, so an accepted
+      // one records them on the row; the next turn then knows they reached Vibe (§3.4).
+      // A continuation leaves the set alone: it carries no assistant history at all.
+      if (taken && plan.seedSession) {
+        entry.foreign = plan.foreign.length === 0 ? undefined : [...plan.foreign]
+      }
       const stored = taken ? await this.persist(entry, seenOf(plan.keys), live.messages) : undefined
       // A fenced turn is not over until its cancellation path has decided whether
       // the child is kept: otherwise the next turn on this session could start
@@ -1816,6 +1911,7 @@ export class Sessions {
     entry.vibeSessionId = undefined
     entry.seen = undefined
     entry.messages = undefined
+    entry.foreign = undefined
     try {
       await this.options.store.remove(STORAGE_SESSION + entry.sessionID)
     } catch (error) {

@@ -44,6 +44,7 @@ import {
 import {
   Sessions,
   type DirectorySource,
+  type HistorySource,
   type SessionStore,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
@@ -121,6 +122,15 @@ export default Plugin.define({
             .get({ sessionID } as unknown as Parameters<typeof ctx.session.get>[0])
             .pipe(Effect.map((session) => sessionDirectory(session, sessionID))),
         )
+      // The visible history, as the host projects it for a request. Lineage reads the
+      // assistant messages' producing provider from it (§3.4): a prompt's user keys
+      // cannot say that an answer or tool round came from another provider.
+      const history: HistorySource = (sessionID) =>
+        Effect.runPromise(
+          ctx.session.context({
+            sessionID,
+          } as unknown as Parameters<typeof ctx.session.context>[0]),
+        )
       // This activation's identity. It is what the `model.request` hook writes, so
       // a cached language model resolves this runtime and never a disposed one.
       const generation = randomUUID()
@@ -146,6 +156,7 @@ export default Plugin.define({
           ? { note: (event: string, data?: Record<string, unknown>) => console.error(`[vibe-agent] ${event} ${JSON.stringify(data ?? {})}`) }
           : {}),
         directory,
+        history,
         // The public Effect assertion: the session owns the fiber that runs it.
         assert: (input) =>
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),

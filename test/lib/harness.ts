@@ -17,6 +17,7 @@ import { Effect } from "effect"
 import {
   Sessions,
   type DirectorySource,
+  type HistorySource,
   type PermissionWatch,
   type RunInput,
   type SessionStore,
@@ -147,6 +148,8 @@ export interface HarnessOptions {
   readonly contain?: SpawnSeam["contain"]
   /** The session directory OpenCode reports; defaults to the harness cwd. */
   readonly directory?: DirectorySource
+  /** The visible history OpenCode reports; defaults to none, as a first turn's would be. */
+  readonly history?: HistorySource
   /** How long a cancel gets before the tree is retired. */
   readonly cancelSettleMs?: number
   /**
@@ -247,6 +250,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     store: storage,
     assert: options.assert ?? allowing(assertions),
     directory: options.directory ?? (async () => cwd),
+    history: options.history ?? (async () => []),
     ...(options.cancelSettleMs === undefined ? {} : { cancelSettleMs: options.cancelSettleMs }),
     ...(hostTools === undefined ? {} : { hostTools }),
     ...(hostTools === undefined

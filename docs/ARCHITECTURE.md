@@ -68,9 +68,10 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool
   policy, no trust-store handling. The environment is inherited minus `MISTRAL_API_KEY`; Vibe still selects the
   credential itself (it may load its own home `.env`), and §5 checks what it selected.
-- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, inflight}` (`seen` = the count and hash of
-  user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per prompt
-  that became one — a command prompt leaves it where it was, §3.2).
+- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, foreign, inflight}`
+  (`seen` = the count and hash of user messages already delivered; `messages` = how many user messages the Vibe
+  session has accepted, one per prompt that became one — a command prompt leaves it where it was, §3.2; `foreign` =
+  the assistant message ids another provider produced that the session's seed carried, §3.4).
   `inflight` is written **before** a prompt is sent, carrying the `messages` count it starts from, and is replaced by
   the new `seen` and `messages` as soon as Vibe's first notification that can only follow an accepted prompt arrives:
   Vibe journals the user message before it runs anything (it echoes it as a `user_message_chunk` only to its VS Code
@@ -185,10 +186,22 @@ cached language model routes by (§3.8). The README configures OpenCode's title 
 model. Vibe compacts its own session history natively.
 
 ### 3.4 History lineage (the only fallback)
-If an OpenCode request does not extend the delivered user messages (edit, revert, fork, provider switch, host
-compaction, or the same text carrying a different image), the plugin starts a new Vibe session seeded with the OpenCode
+If an OpenCode request does not extend the delivered user messages (edit, revert, fork, host
+compaction, or the same text carrying a different image), or the visible history holds an assistant message another
+provider produced that this Vibe session never received, the plugin starts a new Vibe session seeded with the OpenCode
 messages rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible
 notice that the Vibe session was restarted. The first request after that is not cache-warm. No other recovery exists.
+
+The user-message lineage cannot see an assistant answer or tool round added by another provider: the user sequence is
+unchanged, so only the assistant message's own model tells the difference. On every turn the registry reads
+`ctx.session.context`, keeps the ids of assistant messages whose `model.providerID` is not `vibe-agent`, and compares
+them with the `foreign` ids persisted on the session row. A new id seeds the whole visible history again — assistant
+text, tool calls and tool results included — and an accepted seed records every visible foreign id on the row, so the
+next turn is a normal continuation. An assistant Vibe produced itself (`model.providerID === "vibe-agent"`) is never
+counted, so a Vibe-only conversation does not reseed. A row written before `foreign` existed has none, so an existing
+session seeds once on upgrade; a history read that fails refuses the request before anything is sent rather than
+assuming no foreign history exists. The read is the host's latest visible window; a provider-native compaction, which
+§3.3 leaves to Vibe and the host, may keep older assistant rows out of that window.
 
 What `seen` counts and hashes is a **lineage key** per user message, not the text the model reads. For a message with no
 images the key *is* that text, so a record written before images were forwarded still matches and keeps extending. A

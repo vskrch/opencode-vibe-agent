@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A Vibe session that existed before another provider answered in the same OpenCode session no longer keeps only the
+  user messages. The registry reads the visible history, and an assistant message whose `model.providerID` is not
+  `vibe-agent` reseeds the Vibe session with the whole visible conversation, including assistant text, tool calls and
+  tool results. Seeded foreign assistant ids are persisted in the session row, so a plugin restart continues normally
+  and a normal Vibe-only turn does not reseed.
+
 ## [0.3.1] — 2026-12-04
 
 ### Changed
