@@ -316,6 +316,39 @@ describe("elicitation roundtrip", () => {
     await h.dispose()
   })
 
+  test("a session stopped while forms.create is in flight cancels the created form instead of stalling", async () => {
+    const inner = new MemoryForms()
+    let createEntered: (() => void) | undefined
+    let finishCreate: (() => void) | undefined
+    const forms: FormBridge = {
+      async create(input) {
+        createEntered?.()
+        await new Promise<void>((resolve) => {
+          finishCreate = resolve
+        })
+        return inner.create(input)
+      },
+      wait: (input) => inner.wait(input),
+      cancel: (input) => inner.cancel(input),
+    }
+    const h = harness(
+      { turns: [[{ elicitation: {} }, { text: "done" }]] },
+      { forms, elicitationTimeoutMs: 5_000 },
+    )
+    const entered = new Promise<void>((resolve) => {
+      createEntered = resolve
+    })
+    const turn = h.settle({ prompt: userPrompt("ask me") })
+    await entered
+    const stopping = h.sessions.stop("session-1", "deleted")
+    finishCreate?.()
+    await stopping
+    await turn
+    expect(inner.created).toHaveLength(1)
+    expect(inner.cancelled).toContain(inner.created[0]!.id)
+    await h.dispose()
+  })
+
   test("without a form surface the host question tool stays bridged", async () => {
     const h = harness({ turns: [[{ text: "ok" }]] }, { hostTools: [] })
     await h.ready()

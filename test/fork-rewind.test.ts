@@ -159,6 +159,7 @@ describe("native branch", () => {
 
     const parts = await say(h, "session-1", "alo")
     expect(text(parts)).toBe("b")
+    expect(h.prompts().at(-1)).toContain("<opencode-transcript>")
     noFreshSession(h)
     await h.dispose()
   })
@@ -316,19 +317,21 @@ describe("native branch", () => {
       const h1 = harness(
         {
           history: true,
+          loadLeak: true,
           trust: "trusted",
           systemPromptCapability: true,
           turns: [[{ text: "one" }]],
         },
         { cwd, storage },
       )
-      await h1.drive({
+      const parts1 = await h1.drive({
         sessionID: "session-1",
         prompt: [
           { role: "system", content: systemText },
           { role: "user", content: [{ type: "text", text: "first" }] },
         ],
       })
+      expect(text(parts1)).toBe("one")
       const loads1 = h1.entries("recv").filter((entry) => entry.method === "session/load")
       expect(loads1).toHaveLength(1)
       expect((loads1[0]?.systemPrompt as { append?: string } | undefined)?.append).toContain("You are OpenCode.")
@@ -338,13 +341,14 @@ describe("native branch", () => {
       const h2 = harness(
         {
           history: true,
+          loadLeak: true,
           trust: "trusted",
           systemPromptCapability: true,
           turns: [[{ text: "two" }]],
         },
         { cwd, storage },
       )
-      await h2.drive({
+      const parts2 = await h2.drive({
         sessionID: "session-1",
         prompt: [
           { role: "system", content: systemText },
@@ -353,6 +357,7 @@ describe("native branch", () => {
           { role: "user", content: [{ type: "text", text: "second" }] },
         ],
       })
+      expect(text(parts2)).toBe("two")
       const loads2 = h2.entries("recv").filter((entry) => entry.method === "session/load")
       expect(loads2.length).toBeGreaterThanOrEqual(1)
       expect((loads2.at(-1)?.systemPrompt as { append?: string } | undefined)?.append).toContain("You are OpenCode.")
@@ -361,5 +366,42 @@ describe("native branch", () => {
     } finally {
       rmSync(cwd, { recursive: true, force: true })
     }
+  })
+
+  test("staged revert consumed in turn ignores trailing session.revert.committed and preserves systemPrompt on refreshReplay", async () => {
+    const h = harness({
+      history: true,
+      systemPromptCapability: true,
+      turns: [[{ text: "one" }], [{ text: "two" }], [{ text: "three" }], [{ text: "four" }]],
+    })
+    const sys = "You are OpenCode."
+    const turn = async (...messages: ReadonlyArray<UserItem>) => {
+      h.sessions.observeContext("session-1", ctx(...messages))
+      return h.drive({
+        sessionID: "session-1",
+        prompt: [
+          { role: "system", content: sys },
+          ...messages.map((item) => ({
+            role: "user" as const,
+            content: [{ type: "text" as const, text: typeof item === "string" ? item : item.text }],
+          })),
+        ],
+      })
+    }
+
+    await turn("one")
+    await turn("one", "two")
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    await turn("one", { id: "m2b", text: "two edited" })
+    // Delayed commit event arrives after turn() already consumed staged revert.
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    await turn("one", { id: "m2b", text: "two edited" }, { id: "m3", text: "three" })
+
+    expect(received(h, "session/new")).toHaveLength(1)
+    expect(received(h, "_rewind/to")).toHaveLength(1)
+    const loads = received(h, "session/load")
+    expect(loads.length).toBeGreaterThanOrEqual(1)
+    expect((loads.at(-1)?.systemPrompt as { append?: string } | undefined)?.append).toContain(sys)
+    await h.dispose()
   })
 })

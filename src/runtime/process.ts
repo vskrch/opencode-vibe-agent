@@ -67,6 +67,11 @@ export class ContainmentError extends Error {
   }
 }
 
+function runTaskkill(pid: number): boolean {
+  const result = spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" })
+  return result.error === undefined && result.status === 0
+}
+
 function killTreeNow(child: ChildProcess, job?: Job): void {
   if (job) {
     job.close()
@@ -77,14 +82,10 @@ function killTreeNow(child: ChildProcess, job?: Job): void {
   killUncontainedTree(pid, child)
 }
 
-/** Immediately terminates an uncontained child tree (POSIX group or Windows `taskkill`). */
+/** Terminates an uncontained child tree immediately (POSIX process group or Windows `taskkill`). */
 export function killUncontainedTree(pid: number, child?: ChildProcess): void {
   if (process.platform === "win32") {
-    try {
-      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" })
-    } catch {
-      if (child) killRoot(child)
-    }
+    if (!runTaskkill(pid) && child) killRoot(child)
     return
   }
   try {
@@ -380,11 +381,7 @@ async function teardown(child: ChildProcess, grace: number): Promise<Teardown> {
  */
 async function windowsUncontained(child: ChildProcess, pid: number, budget: Budget): Promise<Teardown> {
   const exited = waitExit(child)
-  try {
-    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" })
-  } catch {
-    // A failed launch proves nothing; the bounded wait below decides.
-  }
+  if (!runTaskkill(pid)) killRoot(child)
   if (!(await settles(exited, budget.left))) {
     return { confirmed: false, note: `the tree of ${pid} did not report its exit after taskkill` }
   }
