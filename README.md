@@ -235,6 +235,12 @@ and refreshes it in the background after six hours. Each thinking level Vibe rep
 those are what one Vibe build advertised, not a contract. OpenCode rejects a variant a model does not have, so never
 invent a level.
 
+**Missing a model in OpenCode?** Run `/model` in Vibe to refresh its model list. If the model appears there but is
+still missing in OpenCode, the plugin may be using a cached list. `/reload` reuses that list until it is six hours old.
+
+On macOS or Linux, run `OPENCODE_DB=:memory: opencode --standalone` from the same project folder to check what the
+plugin discovers without its usual cache. This does not update the cache in your usual OpenCode instance.
+
 Choosing `Default` in the variant menu means **no variant**, so the model runs with Vibe's own `thinking` setting. Every
 other menu entry is an explicit level. Discovery publishes the strongest level a model advertises as its settings, which
 is what `Default` resolves to; a model that advertises no levels gets no default rather than an invented one.
