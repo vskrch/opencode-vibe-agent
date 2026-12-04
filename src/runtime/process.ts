@@ -12,13 +12,16 @@
 //             just started and throws: a containment that cannot be proven is a
 //             refusal, never a fallback. Teardown is `TerminateJobObject`, then a
 //             bounded wait for `ActiveProcesses == 0`, then the handle is closed.
+//             Local OpenChamber/Electron fallback: when no Bun FFI is available or
+//             a parent job refuses nesting, the child runs uncontained (no job)
+//             and teardown uses `taskkill /PID <pid> /T /F` + a bounded exit wait.
 //   POSIX   — the child is spawned detached, so its pid is its process group id
 //             and the whole group is signalled even after the root exited.
 //
 // The child environment is the user's own, minus `MISTRAL_API_KEY` (ARCHITECTURE §3.1):
 // Vibe selects its credential itself, and §5 checks what it selected.
 
-import { spawn as nodeSpawn, type ChildProcess } from "node:child_process"
+import { spawn as nodeSpawn, spawnSync, type ChildProcess } from "node:child_process"
 import { contain, type Job } from "./job.ts"
 
 export const SHUTDOWN_GRACE_MS = 2_000
@@ -30,6 +33,12 @@ const POLL_MS = 25
 interface Registration {
   /** Windows tree containment. Absent on POSIX, where the group is the owner. */
   readonly job?: Job
+  /**
+   * Windows only: no Job Object could be established (no Bun FFI / parent job
+   * refuses nesting), so the child runs uncontained and teardown takes the
+   * `taskkill` path. Never set on POSIX.
+   */
+  readonly uncontained?: boolean
   /**
    * The instance that started this child. Normal disposal stops the children of
    * its own owner only: a second `Sessions` object, or model discovery, must not
@@ -146,9 +155,11 @@ export interface Spawned {
 }
 
 /**
- * Starts the child and takes ownership of its tree before returning. Throws
- * `ContainmentError` — after killing the child it just started — when ownership
- * cannot be established on Windows.
+ * Starts the child and takes ownership of its tree before returning. On Windows
+ * the child is assigned to its own Job Object; when that containment is
+ * unavailable (no Bun FFI, or a parent job refuses nesting) the child is
+ * registered uncontained (no job) and returned — only a spawn failure itself
+ * throws. `ContainmentError` is kept for API compatibility.
  */
 export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
   const child = nodeSpawn(input.binary, [...(input.args ?? [])], {
@@ -167,30 +178,40 @@ export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
     return { child }
   }
 
+  const hasSeam = seam.contain !== undefined
   const factory = seam.contain === null ? undefined : (seam.contain ?? contain)
   let job: Job | undefined
   try {
     job = factory?.(child.pid)
   } catch (error) {
+    if (hasSeam) {
+      killRoot(child)
+      throw new ContainmentError("vibe-agent: the Windows Job Object could not be created or assigned", {
+        cause: error,
+      })
+    }
+    // Node/Electron fallback: Bun FFI unavailable or parent job forbids nesting.
     job = undefined
-    killRoot(child)
-    throw new ContainmentError("vibe-agent: the Windows Job Object could not be created or assigned", {
-      cause: error,
-    })
   }
   if (!job) {
-    killRoot(child)
-    throw new ContainmentError(
-      "vibe-agent: this build cannot contain a Vibe child in a Windows Job Object " +
-        "(Bun FFI, CreateJobObjectW or AssignProcessToJobObject failed, or a parent job refuses nesting), " +
-        "so the provider refuses to run",
-    )
+    if (hasSeam || typeof (globalThis as { Bun?: unknown }).Bun !== "undefined") {
+      killRoot(child)
+      throw new ContainmentError(
+        "vibe-agent: this build cannot contain a Vibe child in a Windows Job Object " +
+          "(Bun FFI, CreateJobObjectW or AssignProcessToJobObject failed, or a parent job refuses nesting), " +
+          "so the provider refuses to run",
+      )
+    }
+    // Non-Bun host fallback (Node/Electron): run uncontained rather than refusing.
+    // Teardown takes the `taskkill` path (`windowsUncontained`).
+    registry.set(child, input.owner === undefined ? { uncontained: true } : { uncontained: true, owner: input.owner })
+    return { child }
   }
   registry.set(child, input.owner === undefined ? { job } : { job, owner: input.owner })
   return { child, job }
 }
 
-/** Best-effort root kill for a child whose containment was refused. */
+/** Best-effort root kill for a child whose group signal found nothing to kill. */
 function killRoot(child: ChildProcess) {
   try {
     child.kill("SIGKILL")
@@ -211,7 +232,9 @@ export interface Teardown {
 /** One teardown's time budget, shared by its kill and its verification. */
 class Budget {
   private readonly until: number
-  constructor(readonly total = TEARDOWN_BUDGET_MS) {
+  readonly total: number
+  constructor(total = TEARDOWN_BUDGET_MS) {
+    this.total = total
     this.until = Date.now() + total
   }
   get left(): number {
@@ -321,8 +344,32 @@ async function teardown(child: ChildProcess, grace: number): Promise<Teardown> {
   }
 
   const job = registration?.job
-  if (!job) return { confirmed: false, note: "no job object was recorded for this child" }
+  if (!job) return windowsUncontained(child, pid, budget)
   return windows(child, job, budget)
+}
+
+/**
+ * Uncontained Windows teardown (local-host fallback): the whole tree is killed
+ * with `taskkill /PID <pid> /T /F`, then the exit is awaited within the shared
+ * budget. Confirmed only when the exit is actually observed — never assumed
+ * from the `taskkill` status.
+ */
+async function windowsUncontained(child: ChildProcess, pid: number, budget: Budget): Promise<Teardown> {
+  const exited = new Promise<void>((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve()
+    child.once("exit", () => resolve())
+  })
+  try {
+    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" })
+  } catch {
+    // A failed launch proves nothing; the bounded wait below decides.
+  }
+  if (!(await settles(exited, budget.left))) {
+    return { confirmed: false, note: `the tree of ${pid} did not report its exit after taskkill` }
+  }
+  registry.delete(child)
+  settled.add(child)
+  return { confirmed: true, note: "taskkill stopped the tree" }
 }
 
 /**

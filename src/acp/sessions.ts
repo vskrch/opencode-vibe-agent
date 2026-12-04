@@ -862,8 +862,10 @@ export class Sessions {
   private disposed = false
   /** The one pre-started child this instance holds, until a session adopts it (§3.1). */
   private spare?: Spare
+  private readonly options: SessionOptions
 
-  constructor(private readonly options: SessionOptions) {
+  constructor(options: SessionOptions) {
+    this.options = options
     if (options.hostTools !== undefined) {
       if (!options.bridge) throw new Error("vibe-agent: `hostTools` is set but no bridge runtime was provided")
       this.bridge = new Bridge(options.bridge, {

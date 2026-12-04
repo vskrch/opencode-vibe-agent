@@ -149,12 +149,19 @@ export class AcpClient {
   private exitHandler?: () => void
   /** What this runtime said it takes; text only until `initialize` says otherwise. */
   private runtime: RuntimeCapabilities = TEXT_ONLY
+  private readonly child: ChildProcess
+  private readonly job?: { active(): number | undefined; terminate(): void }
+  private readonly elicitation: boolean
 
   private constructor(
-    private readonly child: ChildProcess,
-    private readonly job: { active(): number | undefined; terminate(): void } | undefined,
-    private readonly elicitation: boolean,
-  ) {}
+    child: ChildProcess,
+    job: { active(): number | undefined; terminate(): void } | undefined,
+    elicitation: boolean,
+  ) {
+    this.child = child
+    this.job = job
+    this.elicitation = elicitation
+  }
 
   /**
    * Starts the child and connects. The child is already contained when this

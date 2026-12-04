@@ -48,8 +48,11 @@ export class VibeLanguageModel implements LanguageModelV3 {
   readonly specificationVersion = "v3"
   readonly provider = PROVIDER_ID
   readonly supportedUrls: Record<string, RegExp[]> = {}
+  readonly modelId: string
 
-  constructor(readonly modelId: string) {}
+  constructor(modelId: string) {
+    this.modelId = modelId
+  }
 
   async doGenerate(_options: LanguageModelV3CallOptions): Promise<never> {
     throw new Error(

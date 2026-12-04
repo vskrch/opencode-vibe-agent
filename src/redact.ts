@@ -36,7 +36,10 @@ export function sanitize(value: unknown, limit = DEFAULT_LIMIT): string {
 /** Keeps the tail of a stream so a long-running child cannot grow it. */
 export class Tail {
   private text = ""
-  constructor(private readonly limit = 8 * 1024) {}
+  private readonly limit: number
+  constructor(limit = 8 * 1024) {
+    this.limit = limit
+  }
 
   push(chunk: string): void {
     this.text += chunk

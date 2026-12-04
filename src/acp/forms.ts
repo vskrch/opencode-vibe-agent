@@ -60,7 +60,11 @@ export interface ConnectFormsOptions {
 type Client = ReturnType<typeof OpenCode.make>
 
 class ClientForms implements FormBridge {
-  constructor(private readonly client: Client) {}
+  private readonly client: Client
+
+  constructor(client: Client) {
+    this.client = client
+  }
 
   async create(input: FormCreateInput): Promise<{ readonly id: string }> {
     const form = await withTimeout(
