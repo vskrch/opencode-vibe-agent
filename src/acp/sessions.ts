@@ -16,6 +16,7 @@ import { createHash, randomBytes } from "node:crypto"
 import { statSync } from "node:fs"
 import { isAbsolute } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider"
+import type { CreateElicitationRequest, CreateElicitationResponse } from "@agentclientprotocol/sdk"
 import { Effect, Fiber } from "effect"
 import {
   NATIVE_TOOL_NAMES,
@@ -53,6 +54,8 @@ import {
   type BridgeTransport,
 } from "./bridge.ts"
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
+import { answerOf, mapElicitation } from "./elicitation.ts"
+import type { FormBridge } from "./forms.ts"
 import { instructionSources } from "../model/instructions.ts"
 import {
   MAX_IMAGES_PER_PROMPT,
@@ -200,6 +203,15 @@ export interface SessionOptions {
    * needed to answer exactly that one.
    */
   readonly permissionWatch?: PermissionWatch
+  /**
+   * OpenCode's form surface (ARCHITECTURE §4.7). Present when this activation
+   * proved it is the same process as the local OpenCode service, so
+   * `elicitation.form` is advertised and the native `ask_user_question` is
+   * enabled. Absent keeps `question` on the host-tool bridge.
+   */
+  readonly forms?: FormBridge
+  /** How long a question may wait for the user; defaults to thirty minutes. */
+  readonly elicitationTimeoutMs?: number
 }
 
 /** The forwarded slice of the host's permission domain. */
@@ -209,6 +221,9 @@ export interface PermissionWatch {
 
 /** How long `session/cancel` gets before the tree is retired. */
 const CANCEL_SETTLE_MS = 5_000
+
+/** A question is human-paced; thirty minutes is a bound, not a deadline. */
+const DEFAULT_ELICITATION_TIMEOUT_MS = 30 * 60_000
 
 /**
  * The waits before each resend of a prompt a stale turn refused (§3.1). Cancelling that
@@ -781,6 +796,12 @@ export class Sessions {
    */
   private readonly planTag = randomBytes(3).toString("hex")
   /**
+   * Forms this activation is waiting on, keyed `sessionID|formID` (§4.7). They
+   * are cancelled when the session or the plugin goes away, so a closed turn
+   * never leaves a dead question in the OpenCode dock.
+   */
+  private readonly elicitations = new Map<string, { readonly sessionID: string; readonly formID: string }>()
+  /**
    * Background-notification ids seen on the bus but not yet delivered, per
    * OpenCode session (§3.9). The `context` hook intersects this with a
    * request's message ids; the turn that delivers them commits and removes them.
@@ -976,6 +997,7 @@ export class Sessions {
   /** `session.deleted` and every other external stop. Idempotent. */
   async stop(sessionID: string, reason: string): Promise<void> {
     this.closed.add(sessionID)
+    await this.cancelElicitations(sessionID)
     this.abandonParks(sessionID, `session stopped: ${reason}`)
     this.pendingWakes.delete(sessionID)
     this.serving.delete(sessionID)
@@ -1192,6 +1214,7 @@ export class Sessions {
   async dispose(): Promise<void> {
     this.disposed = true
     this.abandonParks(undefined, "dispose")
+    await this.cancelElicitations()
     const entries = [...this.entries.values()]
     await Promise.all(entries.map((entry) => (entry.live ? this.fence(entry.live, "dispose") : undefined)))
     await Promise.all(entries.map((entry) => this.retire(entry, "graceful")))
@@ -2093,6 +2116,8 @@ export class Sessions {
       onUpdate: (notification) => this.update(entry, notification.sessionId, notification.update),
       onRetrying: (notice) => this.retrying(entry, notice),
       onPermission: (request) => this.permission(entry, request),
+      onElicitation: (request, signal) => this.elicitation(entry, request, signal),
+      elicitation: this.options.forms !== undefined,
     })
     entry.child = client
     this.note("child.started", { sessionID: entry.sessionID })
@@ -2149,6 +2174,13 @@ export class Sessions {
           // time, including while the spare is still initializing.
           return target === undefined ? Promise.resolve<PermissionAnswer>("cancelled") : this.permission(target, request)
         },
+        onElicitation: (request, signal) => {
+          const target = spare?.target
+          return target === undefined
+            ? Promise.resolve<CreateElicitationResponse>({ action: "decline" })
+            : this.elicitation(target, request, signal)
+        },
+        elicitation: this.options.forms !== undefined,
       })
       const ready = client.initialize().then(() => undefined)
       // An unadopted spare's failure is read by `adopt`, if a session ever asks for it.
@@ -2740,6 +2772,13 @@ export class Sessions {
     const tools: BridgeTool[] = []
     for (const tool of passed) {
       if (tool.name.length === 0 || seen.has(tool.name) || NATIVE_TOOL_NAMES.has(tool.name)) continue
+      // With a form surface, Vibe's own `ask_user_question` is enabled and
+      // renders in OpenCode's question dock; advertising the host's `question`
+      // as well would put a second, 60-second-bound path beside it (§4.7).
+      if (this.options.forms !== undefined && tool.name === "question") {
+        this.skip(sessionID, tool.name, "the native question tool is served by form elicitation")
+        continue
+      }
       if (allow.length > 0 && !allow.includes(tool.name)) continue
       // One unusable descriptor would otherwise cost the whole list, so it is skipped on
       // its own — loudly, because the model simply never sees that tool.
@@ -2899,6 +2938,117 @@ export class Sessions {
     }
     this.note("permission.answered", { sessionID: entry.sessionID, tool: mapping.tool, outcome })
     return answer(request.options, outcome)
+  }
+
+  // ------------------------------------------------------------- elicitation
+
+  /**
+   * One `elicitation/create` from Vibe (§4.7). The schema is mapped to an
+   * OpenCode form, the turn waits for the user's answer, and the answer travels
+   * back as ACP content. A refusal or a failed form is a decline, never an
+   * error: the model can continue without the answer. A dismissed form is a
+   * cancel, and the form is cancelled in OpenCode so the dock does not keep a
+   * question nobody is waiting for.
+   */
+  private async elicitation(
+    entry: Entry,
+    request: CreateElicitationRequest,
+    signal: AbortSignal,
+  ): Promise<CreateElicitationResponse> {
+    const forms = this.options.forms
+    if (forms === undefined) return { action: "decline" }
+
+    let mapped: ReturnType<typeof mapElicitation>
+    try {
+      mapped = mapElicitation(request)
+    } catch (error) {
+      this.note("elicitation.refused", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+      return { action: "decline" }
+    }
+    if (mapped.kind === "refuse") {
+      this.note("elicitation.refused", { sessionID: entry.sessionID, reason: mapped.reason })
+      return { action: "decline" }
+    }
+
+    let form: { readonly id: string }
+    try {
+      form = await forms.create({ sessionID: entry.sessionID, ...mapped.form })
+    } catch (error) {
+      this.note("elicitation.create-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+      return { action: "decline" }
+    }
+    const key = `${entry.sessionID}|${form.id}`
+    this.elicitations.set(key, { sessionID: entry.sessionID, formID: form.id })
+    this.note("elicitation.created", { sessionID: entry.sessionID, formID: form.id })
+
+    const controller = new AbortController()
+    const forward = () => controller.abort()
+    signal.addEventListener("abort", forward, { once: true })
+    const timer = setTimeout(
+      () => controller.abort(),
+      this.options.elicitationTimeoutMs ?? DEFAULT_ELICITATION_TIMEOUT_MS,
+    )
+    timer.unref?.()
+    try {
+      const outcome = await forms.wait({
+        sessionID: entry.sessionID,
+        formID: form.id,
+        signal: controller.signal,
+      })
+      if (outcome.status === "answered") {
+        const content = answerOf(mapped.form.fields, outcome.answer)
+        if (content === undefined) {
+          this.note("elicitation.incomplete", { sessionID: entry.sessionID, formID: form.id })
+          return { action: "decline" }
+        }
+        this.note("elicitation.answered", { sessionID: entry.sessionID, formID: form.id })
+        return { action: "accept", content }
+      }
+      this.note("elicitation.ended", {
+        sessionID: entry.sessionID,
+        formID: form.id,
+        reason: outcome.status,
+      })
+      await forms
+        .cancel({
+          sessionID: entry.sessionID,
+          formID: form.id,
+          ...(outcome.status === "aborted" ? { message: "The question was cancelled." } : {}),
+        })
+        .catch(() => undefined)
+      return { action: outcome.status === "failed" ? "decline" : "cancel" }
+    } catch (error) {
+      this.note("elicitation.wait-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+      await forms
+        .cancel({
+          sessionID: entry.sessionID,
+          formID: form.id,
+          message: "The question could not be read.",
+        })
+        .catch(() => undefined)
+      return { action: "decline" }
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener("abort", forward)
+      this.elicitations.delete(key)
+    }
+  }
+
+  /** Cancels every form this activation still waits on, optionally one session's. */
+  private async cancelElicitations(sessionID?: string): Promise<void> {
+    const forms = this.options.forms
+    if (forms === undefined) return
+    for (const pending of [...this.elicitations.values()]) {
+      if (sessionID !== undefined && pending.sessionID !== sessionID) continue
+      this.elicitations.delete(`${pending.sessionID}|${pending.formID}`)
+      await forms
+        .cancel({
+          sessionID: pending.sessionID,
+          formID: pending.formID,
+          message: "The Vibe session ended before this question was answered.",
+        })
+        .catch(() => undefined)
+    }
   }
 
   // ----------------------------------------------------------- host-tool bridge

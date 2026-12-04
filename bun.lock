@@ -6,7 +6,9 @@
       "name": "opencode-vibe-agent",
       "dependencies": {
         "@agentclientprotocol/sdk": "^2.12.0",
+        "@opencode/client": "2.4.2",
         "@opencode/plugin": "2.4.2",
+        "@opencode/schema": "2.4.2",
         "effect": "4.1.0",
       },
       "devDependencies": {

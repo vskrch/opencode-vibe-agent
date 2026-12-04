@@ -49,6 +49,7 @@ import {
   type SessionStore,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
+import { connectOpenCodeForms, type FormsConnection } from "./acp/forms.ts"
 import { discover, strongest, type CatalogModel } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
@@ -148,6 +149,21 @@ export default Plugin.define({
       const bridge = wiring.bridge
       const hostTools =
         bridge === undefined ? undefined : decision.mode === "allow" ? [...decision.tools] : []
+      // The question surface (§4.7). It is this host's own form API, not a second
+      // server: the pid check keeps a form from being created in another process's
+      // database. A failure is a logged disable, and `question` stays bridged.
+      const forms = yield* Effect.promise(() =>
+        connectOpenCodeForms({ hostPID: process.pid }).catch(
+          (error: unknown): FormsConnection => ({
+            disabled: error instanceof Error ? error.message : String(error),
+          }),
+        ),
+      )
+      if (forms.disabled !== undefined) {
+        console.error(`[vibe-agent] elicitation.disabled ${forms.disabled}`)
+      } else {
+        console.error("[vibe-agent] elicitation.ready host form surface")
+      }
       const sessions = new Sessions({
         launcher: { binary, args, env },
         store,
@@ -163,6 +179,7 @@ export default Plugin.define({
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
         ...(hostTools === undefined ? {} : { hostTools }),
         ...(bridge === undefined ? {} : { bridge }),
+        ...(forms.forms === undefined ? {} : { forms: forms.forms }),
         // The permission surface, used only to reject the one request an unattended ask
         // for a bridged tool published, as soon as it is published.
         ...(bridge === undefined

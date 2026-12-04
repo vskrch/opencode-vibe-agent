@@ -307,6 +307,12 @@ interface Step {
   readonly permission?: Ask
   readonly permissions?: ReadonlyArray<Ask>
   readonly backgroundPermission?: Ask
+  /** One `elicitation/create` this script sends, as Vibe's `ask_user_question` does. */
+  readonly elicitation?: {
+    readonly message?: string
+    readonly schema?: unknown
+    readonly toolCallId?: string
+  }
   /** A `tools/call` sent to a spawned MCP server; awaited, like Vibe's bridged call. */
   readonly mcpCall?: McpCall
   /** The same call, started without awaiting it. */
@@ -912,6 +918,38 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
     }
     if (step.permission) {
       await ask(step.permission, sessionId)
+      continue
+    }
+    if (step.elicitation !== undefined) {
+      const request = {
+        sessionId,
+        ...(step.elicitation.toolCallId === undefined ? {} : { toolCallId: step.elicitation.toolCallId }),
+        mode: "form",
+        message: step.elicitation.message ?? "User input required",
+        requestedSchema:
+          step.elicitation.schema ??
+          {
+            type: "object",
+            properties: {
+              q0: {
+                type: "string",
+                title: "Pick",
+                description: "Pick A or B",
+                oneOf: [
+                  { const: "A", title: "A" },
+                  { const: "B", title: "B" },
+                ],
+              },
+            },
+            required: ["q0"],
+          },
+      }
+      try {
+        const answer = await requestClient("elicitation/create", request)
+        log({ ev: "elicitation-answer", answer })
+      } catch (error) {
+        log({ ev: "elicitation-error", error: String(error) })
+      }
       continue
     }
     if (step.backgroundPermission) {

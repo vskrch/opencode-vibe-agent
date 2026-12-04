@@ -3,10 +3,10 @@
 // Thin on purpose. It knows how to start a contained child, speak the ACP
 // methods this adapter uses plus Vibe's `_identity/read` and `_account/read`
 // extensions, hear its `_session/retrying` one, and answer
-// `session/request_permission` through a callback the session owns. It decides
-// nothing: no tool is enabled here, no permission is granted here, and no
-// capability is advertised that would let Vibe act through the client (no fs, no
-// terminal, no elicitation).
+// `session/request_permission` and `elicitation/create` through callbacks the
+// session owns. It decides nothing: no tool is enabled here, no permission is
+// granted here, and no capability is advertised that would let Vibe act through
+// the client (no fs, no terminal; elicitation is a question form only, §4.7).
 //
 // The extensions are wire names, not Vibe method names: an ACP extension request
 // must begin with `_`, and the router strips it before Vibe's handler matches the
@@ -18,6 +18,7 @@
 // The client identity is honest: Vibe reports it upstream, so it is never spoofed.
 
 import type { ChildProcess } from "node:child_process"
+import type { CreateElicitationRequest, CreateElicitationResponse } from "@agentclientprotocol/sdk"
 import { client as acpClient, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk"
 import { CLIENT_INFO } from "../config.ts"
 import { Tail, sanitize } from "../redact.ts"
@@ -82,6 +83,14 @@ export interface AcpClientInput {
   readonly onRetrying?: (notification: RetryingNotification) => void
   /** Every `session/request_permission`; the answer is an option id or a cancel. */
   readonly onPermission: (params: PermissionRequest) => Promise<PermissionAnswer>
+  /**
+   * Every `elicitation/create` this child sends. Present only when the plugin
+   * has a form surface to show it in; absent means the capability is not
+   * advertised and the request is refused.
+   */
+  readonly onElicitation?: (request: CreateElicitationRequest, signal: AbortSignal) => Promise<CreateElicitationResponse>
+  /** Whether `initialize` advertises form elicitation (`elicitation.form`). */
+  readonly elicitation?: boolean
   readonly seam?: SpawnSeam
   /** The instance that owns this child; `process.stopAll(owner)` stops only its own. */
   readonly owner?: symbol
@@ -143,7 +152,8 @@ export class AcpClient {
 
   private constructor(
     private readonly child: ChildProcess,
-    private readonly job?: { active(): number | undefined; terminate(): void },
+    private readonly job: { active(): number | undefined; terminate(): void } | undefined,
+    private readonly elicitation: boolean,
   ) {}
 
   /**
@@ -163,7 +173,7 @@ export class AcpClient {
       input.seam ?? {},
     )
     const child = spawned.child
-    const client = new AcpClient(child, spawned.job)
+    const client = new AcpClient(child, spawned.job, input.elicitation === true)
     child.stdin?.on("error", () => {})
     child.stderr?.on("data", (chunk: Buffer) => client.errors.push(chunk.toString("utf8")))
 
@@ -207,6 +217,10 @@ export class AcpClient {
         if (answer === "cancelled") return { outcome: { outcome: "cancelled" as const } }
         return { outcome: { outcome: "selected" as const, optionId: answer.optionId } }
       })
+      .onRequest("elicitation/create", async ({ params, signal }) => {
+        if (input.onElicitation === undefined) return { action: "decline" as const }
+        return input.onElicitation(params, signal)
+      })
       .onNotification("session/update", ({ params }) => {
         input.onUpdate(params as unknown as SessionUpdateNotification)
       })
@@ -247,9 +261,11 @@ export class AcpClient {
   async initialize(): Promise<RuntimeCapabilities> {
     const answer = await this.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
-      // No fs, no terminal, no elicitation: Vibe reaches the workspace only
-      // through its own contained tools (ARCHITECTURE §3.1).
-      clientCapabilities: {},
+      // No fs and no terminal: Vibe reaches the workspace only through its own
+      // contained tools (ARCHITECTURE §3.1). Form elicitation is advertised only
+      // when this activation has OpenCode's own form surface to show it in
+      // (§4.7), so Vibe's `ask_user_question` is enabled without a second UI.
+      clientCapabilities: this.elicitation ? { elicitation: { form: {} } } : {},
       clientInfo: CLIENT_INFO,
     })
     // The runtime's own answer decides what a prompt may carry (ARCHITECTURE §3.2).

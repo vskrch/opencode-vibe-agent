@@ -23,6 +23,7 @@ import {
   type SessionStore,
 } from "../../src/acp/sessions.ts"
 import type { Assert, AssertRequest } from "../../src/acp/permission.ts"
+import type { FormBridge } from "../../src/acp/forms.ts"
 import { toolSpecs } from "../../src/model/language-model.ts"
 import { make as converter, type TurnEvent } from "../../src/model/convert.ts"
 import type { SessionKind } from "../../src/config.ts"
@@ -164,6 +165,10 @@ export interface HarnessOptions {
   readonly bridgeName?: string
   /** The host's pending-permission surface, for the unattended-ask path. */
   readonly permissionWatch?: PermissionWatch
+  /** OpenCode's form surface; absent leaves elicitation off and `question` bridged. */
+  readonly forms?: FormBridge
+  /** How long a question waits; tests set a short bound where they need one. */
+  readonly elicitationTimeoutMs?: number
 }
 
 export interface Harness {
@@ -263,6 +268,8 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
           },
         }),
     ...(options.permissionWatch === undefined ? {} : { permissionWatch: options.permissionWatch }),
+    ...(options.forms === undefined ? {} : { forms: options.forms }),
+    ...(options.elicitationTimeoutMs === undefined ? {} : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
     note: (event, data) => events.push(data === undefined ? { event } : { event, data }),
   })
 
