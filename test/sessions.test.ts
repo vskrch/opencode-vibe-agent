@@ -1273,7 +1273,6 @@ describe("A7 lineage", () => {
   })
 })
 
-<<<<<<< HEAD
 describe("retry notices", () => {
   test("a retrying turn shows Vibe's notice as a text part of that turn", async () => {
     // `_session/retrying` is an extension notification (`vibe/acp/agent.py:478-481,905-914`)

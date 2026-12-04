@@ -44,6 +44,7 @@ import {
 import {
   Sessions,
   type DirectorySource,
+  type ForkBoundary,
   type HistorySource,
   type SessionStore,
 } from "./acp/sessions.ts"
@@ -271,6 +272,23 @@ export default Plugin.define({
       // an effect whose result never arrived (§3.5).
       yield* ctx.session.hook("retry", vetRetry(), { providerID: PROVIDER_ID })
 
+      // OpenCode's own user-message ids, for native fork/rewind. This runs with
+      // or without the host-tool bridge: a branch anchor is not a tool.
+      yield* ctx.session.hook(
+        "context",
+        (event) =>
+          Effect.sync(() => {
+            sessions.observeContext(event.sessionID, event.messages)
+            if (!hostBridge) return
+            const ids = sessions.wakeIdsFor(
+              event.sessionID,
+              event.messages.map((message) => message.id),
+            )
+            if (ids.length > 0) event.options[WAKE_CHANNEL] = { notifications: ids }
+          }),
+        { providerID: PROVIDER_ID },
+      )
+
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({ types: ["session.deleted"] })
@@ -280,6 +298,70 @@ export default Plugin.define({
                 const data = (event as { data?: { sessionID?: string } }).data
                 if (!data?.sessionID) return
                 await sessions.stop(data.sessionID, "session deleted")
+              }),
+            ),
+            Effect.catchCause(() => Effect.void),
+          ),
+      )
+
+      // OpenCode's own branch events carry the boundary message id the provider
+      // request cannot carry. The registry turns them into Vibe's native
+      // `session/fork` / `rewind/to` when it can name the journal entry, and
+      // leaves the lineage fallback in place when it cannot.
+      yield* Effect.forkScoped(
+        ctx.event
+          .subscribe({
+            types: [
+              "session.forked",
+              "session.revert.staged",
+              "session.revert.cleared",
+              "session.revert.committed",
+            ],
+          })
+          .pipe(
+            Stream.runForEach((event) =>
+              Effect.promise(async () => {
+                const data = (event as {
+                  type?: string
+                  data?: {
+                    sessionID?: string
+                    parentID?: string
+                    boundary?: { type?: unknown; messageID?: unknown }
+                    to?: unknown
+                    revert?: { messageID?: unknown }
+                  }
+                }).data
+                const type = (event as { type?: string }).type
+                if (data?.sessionID === undefined) return
+                if (type === "session.forked") {
+                  if (
+                    data.parentID === undefined ||
+                    (data.boundary?.type !== "before" && data.boundary?.type !== "through") ||
+                    typeof data.boundary.messageID !== "string"
+                  ) {
+                    return
+                  }
+                  const boundary: ForkBoundary = {
+                    type: data.boundary.type,
+                    messageID: data.boundary.messageID,
+                  }
+                  await sessions.forked({ sessionID: data.sessionID, parentID: data.parentID, boundary })
+                  return
+                }
+                if (type === "session.revert.staged") {
+                  const messageID = data.revert?.messageID
+                  if (typeof messageID === "string") {
+                    sessions.revertStaged({ sessionID: data.sessionID, to: messageID })
+                  }
+                  return
+                }
+                if (type === "session.revert.cleared") {
+                  sessions.revertCleared(data.sessionID)
+                  return
+                }
+                if (type === "session.revert.committed" && typeof data.to === "string") {
+                  await sessions.reverted({ sessionID: data.sessionID, to: data.to })
+                }
               }),
             ),
             Effect.catchCause(() => Effect.void),
@@ -325,19 +407,15 @@ export default Plugin.define({
         )
       }
 
-      // The `context` hook is not the bridge's: the request's message ids are what keep
-      // a steer from cancelling the turn its own message starts, because the host
-      // publishes an inbox event for every prompt and the inbox id is the message id
-      // (§3.5). The wake publication inside it stays the bridge's (§3.9): a subagent
-      // background notification is enqueued on the bus before the request that carries
-      // it is built, and the ids cannot travel in the prompt itself — core strips them —
-      // so the intersection of the pending set with those ids is published as a provider
-      // option the model reads back in `doStream`. With the bridge off nothing is
-      // tracked and no option is written.
+      // The `context` hook is not the bridge's: the request's message ids keep a
+      // steer from cancelling the turn its own message starts, user-message ids anchor
+      // native fork/rewind, and with the bridge on it publishes pending wakes (§3.5,
+      // §3.9).
       yield* ctx.session.hook(
         "context",
         (event) =>
           Effect.sync(() => {
+            sessions.observeContext(event.sessionID, event.messages)
             const ids = event.messages.map((message) => message.id)
             sessions.requestIds(
               event.sessionID,

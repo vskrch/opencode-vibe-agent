@@ -28,15 +28,27 @@ import type { McpServerEntry } from "./bridge.ts"
 export interface RuntimeCapabilities {
   /** `agentCapabilities.promptCapabilities.image`: image blocks are accepted. */
   readonly image: boolean
+  /** `agentCapabilities.sessionCapabilities.fork`: `session/fork` is served. */
+  readonly fork: boolean
 }
 
 /** Nothing is assumed: a runtime that says nothing about images takes text only. */
-const TEXT_ONLY: RuntimeCapabilities = { image: false }
+const TEXT_ONLY: RuntimeCapabilities = { image: false, fork: false }
 
 function capabilitiesOf(answer: unknown): RuntimeCapabilities {
-  const agent = (answer as { agentCapabilities?: { promptCapabilities?: { image?: unknown } } } | undefined)
-    ?.agentCapabilities
-  return { image: agent?.promptCapabilities?.image === true }
+  const agent = (answer as {
+    agentCapabilities?: {
+      promptCapabilities?: { image?: unknown }
+      sessionCapabilities?: { fork?: unknown }
+    }
+  } | undefined)?.agentCapabilities
+  return {
+    image: agent?.promptCapabilities?.image === true,
+    // ACP says the capability is an object when it is served. The object is
+    // reserved for future fork options, so its presence — not a field in it — is
+    // the answer this build reads.
+    fork: agent?.sessionCapabilities?.fork !== undefined && agent.sessionCapabilities.fork !== null,
+  }
 }
 
 export interface SessionUpdateNotification {
@@ -264,6 +276,59 @@ export class AcpClient {
     return this.request("session/load", { sessionId, cwd, mcpServers })
   }
 
+  /**
+   * `session/fork` (ACP's unstable fork method, served by Vibe 3.2.0). The
+   * optional message id is Vibe's own journal id for the user message to fork
+   * through; omitting it copies the whole session.
+   *
+   * The boundary has to travel in `_meta`: ACP's `ForkSessionRequest` declares
+   * only `sessionId`, `cwd`, the roots and the MCP servers, and Vibe's router
+   * calls the handler with the model's own fields plus `field_meta` — an
+   * unknown top-level `messageId` is dropped before `fork_session` can read it.
+   * Vibe's `ForkSessionParams` does accept `messageId`, so the reserved
+   * `_meta` bag is the one path that reaches `**kwargs` (acp/router.py
+   * `_make_func`; vibe/acp/agent.py `ForkSessionParams`). Keep the top-level
+   * field too for a runtime whose ACP schema starts carrying it.
+   *
+   * The child is active when the request returns, so its first turn can prompt
+   * without another load.
+   */
+  async forkSession(
+    sessionId: string,
+    cwd: string,
+    messageId?: string,
+    mcpServers: readonly McpServerEntry[] = [],
+  ): Promise<SessionResponse> {
+    return this.request("session/fork", {
+      sessionId,
+      cwd,
+      ...(messageId === undefined ? {} : { messageId, _meta: { messageId } }),
+      mcpServers,
+    })
+  }
+
+  /**
+   * Vibe's `rewind/to` extension: drop `messageId` and everything after it in
+   * place, returning the removed user message. The wire name carries ACP's
+   * extension prefix; Vibe's router strips it before matching `rewind/to`
+   * (vibe/acp/agent.py:1259,1694). `restoreFiles` is false because OpenCode owns
+   * the workspace snapshot and restores it itself; doing both would apply two
+   * different checkpoints to one tree.
+   */
+  async rewindTo(sessionId: string, messageId: string, restoreFiles = false): Promise<RewindResponse> {
+    return this.request("_rewind/to", { sessionId, messageId, restoreFiles })
+  }
+
+  /**
+   * Releases a session from this child without deleting its journal. A forked
+   * session belongs to the parent's connection until it is closed; the child
+   * session's own `vibe-acp` then loads it by id. Vibe reports "Session is
+   * already open" if that release is skipped.
+   */
+  async closeSession(sessionId: string): Promise<void> {
+    await this.request("session/close", { sessionId })
+  }
+
   async setConfigOption(sessionId: string, configId: string, value: string): Promise<SetConfigResponse> {
     return this.request("session/set_config_option", { sessionId, configId, value })
   }
@@ -360,6 +425,13 @@ export interface SessionResponse {
   readonly configOptions?: ReadonlyArray<ConfigOption> | null
   /** ACP's extension bag, unvalidated: `workspaceTrust` is what makes it speak (§3.2). */
   readonly _meta?: unknown
+}
+
+/** `rewind/to`'s answer: the user message it removed and the files it restored. */
+export interface RewindResponse {
+  readonly messageContent?: string
+  readonly restoreErrors?: ReadonlyArray<string>
+  readonly restoredPaths?: ReadonlyArray<string>
 }
 
 /**

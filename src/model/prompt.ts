@@ -187,6 +187,17 @@ function keyOf(text: string, images: ReadonlyArray<ImageBlock>): string {
  * nothing but files Vibe already has, or nothing at all, still says where the model runs.
  * It never reaches a user block, so the lineage keys are the same with or without it.
  */
+/**
+ * One user message rendered exactly as `transcript` renders it. The context hook
+ * reads OpenCode's own stored messages, whose content is a different shape from
+ * the provider prompt, so this is the one place both can share: a stored message
+ * that renders empty carries no user text and is not a branch anchor.
+ */
+export function renderUser(content: unknown): string | undefined {
+  const lines = textOf(content)
+  return lines.length === 0 ? undefined : block("user", lines)
+}
+
 export function transcript(
   prompt: LanguageModelV3Prompt,
   sources?: InstructionSources,

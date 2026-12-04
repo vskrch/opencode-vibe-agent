@@ -597,9 +597,12 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   that never arrived. When it cannot prove that, a compacted or trimmed replay cannot show the message never arrived, so
   the session keeps its refusal and nothing is sent — and a recovery that cannot be recorded refuses the request rather
   than run on a count that was never stored.
-- **History lineage restarts the Vibe session.** If an OpenCode request no longer extends the user messages already
-  delivered (you edited or reverted a message, switched provider, restored a fork), the plugin starts a new Vibe session
-  seeded with the rendered OpenCode history and streams a short visible notice. That first request is not cache-warm.
+- **History lineage prefers a native branch, then restarts.** If an OpenCode request no longer extends the user messages
+  already delivered (you edited or reverted a message, switched provider, restored a fork), the plugin first uses Vibe's
+  `session/fork` or `rewind/to` when the boundary is the edge of one Vibe prompt. That keeps the retained session's tool,
+  approval and cache state. A boundary inside a multi-message prompt, a runtime without those methods, or a failed branch
+  operation falls back to a new Vibe session seeded with the rendered OpenCode history, with a short visible notice; that
+  first request is not cache-warm.
 - **A host plugin reload ends running Vibe turns**, and the next turn respawns. OpenCode also keeps the language model
   it built before the reload, so each activation routes its cached models by a per-request generation header and they
   keep working instead of failing with "the plugin is shutting down"; a request that arrives while no generation is
@@ -613,6 +616,13 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   where an accepted prompt commits it, or where you cancel that message.
 
 ## Known limitations and planned work
+
+### Branch limitations
+
+- **Native branch needs a prompt-edge boundary.** Vibe's fork cursor is a user-message journal id and its rewind cursor
+  removes that whole journal entry. A boundary inside a prompt that carried several OpenCode user messages cannot be
+  named exactly, so it uses the lineage seed instead. Forking before the first message is an empty fork, which Vibe
+  rejects; that boundary also falls back.
 
 ### Known limitations in 0.3.1
 

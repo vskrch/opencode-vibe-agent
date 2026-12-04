@@ -19,7 +19,8 @@ streaming, available usage, cancellation, reliable Windows process cleanup.
 Not in v0.2.0 (documented): enforced read-only roles (§4.5); OpenCode native-tool parity for what the bridge does not
 carry — Vibe's own native equivalents, a name MCP cannot publish, and a tool the host starts passing after the Vibe
 session opened (§4.3, §4.6); skills/MCP bridges or imports; configuration sync or management; title/compaction/generate
-served by Vibe (§3.3); fork and provider switching with shared native history; crash recovery beyond `session/load`; OMO
+served by Vibe (§3.3); provider switching with shared native history (native fork/rewind at a Vibe prompt edge is
+described in §3.4); crash recovery beyond `session/load`; OMO
 host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; client fs/terminal capabilities.
 
 ## 2. Principles
@@ -185,12 +186,19 @@ OpenCode setting to change. The same hook writes the effective agent and the ser
 cached language model routes by (§3.8). The README configures OpenCode's title and compaction agents to a non-Vibe
 model. Vibe compacts its own session history natively.
 
-### 3.4 History lineage (the only fallback)
+### 3.4 History lineage (native branch first, then fallback)
 If an OpenCode request does not extend the delivered user messages (edit, revert, fork, host
 compaction, or the same text carrying a different image), or the visible history holds an assistant message another
-provider produced that this Vibe session never received, the plugin starts a new Vibe session seeded with the OpenCode
-messages rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible
-notice that the Vibe session was restarted. The first request after that is not cache-warm. No other recovery exists.
+provider produced that this Vibe session never received, the plugin first tries the runtime's native branch: a fork
+uses `session/fork` at the boundary's Vibe journal id, and a revert uses Vibe's `rewind/to` extension. The anchor comes
+from OpenCode's `context` hook (the only place an OpenCode message id exists) and a `session/load` replay (the only
+protocol read that carries Vibe's journal ids for a non-VS-Code client). Native branching is used only when the
+boundary is the edge of one Vibe prompt; a boundary inside a multi-message prompt, a runtime without the methods, or a
+failed request falls through to the seed below.
+
+The fallback starts a new Vibe session seeded with the OpenCode messages rendered as plain text (the existing
+`model/prompt.ts` render), and the stream begins with a short visible notice that the Vibe session was restarted. The
+first request after that is not cache-warm.
 
 The user-message lineage cannot see an assistant answer or tool round added by another provider: the user sequence is
 unchanged, so only the assistant message's own model tells the difference. On every turn the registry reads
