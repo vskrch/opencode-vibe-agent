@@ -1,0 +1,14 @@
+{
+  "rules": [
+    {
+      "path": "src/**/*.ts",
+      "rule": "Verify Node strip-safe TypeScript (no parameter properties), single session/load per child (no loadLeak), fail-closed Bun containment on Windows, bounded caches/timers, and zero secret or global ~/.config/opencode mutations.",
+      "merge_system_rule": true
+    },
+    {
+      "path": ".github/workflows/*.yml",
+      "rule": "Pin third-party GitHub Actions to full commit SHAs, declare timeout-minutes and least-privilege permissions, and keep package names accurate.",
+      "merge_system_rule": true
+    }
+  ]
+}

@@ -467,6 +467,10 @@ interface Entry {
    * session row (§3.9). A request carrying one of them again is refused rather
    * than replayed — never keyed on child session, state or text, only on the id.
    */
+  /** Last `systemPrompt` sent to Vibe, reused across `refreshReplay` loads. */
+  lastSystemPrompt?: string
+  /** Whether the current child received the session's `systemPrompt`. */
+  systemPromptApplied?: boolean
   wakes?: string[]
   live?: Live
 }
@@ -881,6 +885,8 @@ export class Sessions {
     string,
     { readonly to: string; readonly context?: ReadonlyArray<ContextMessage> }
   >()
+  /** Rewind boundaries consumed directly by `turn()` before `session.revert.committed` arrived. */
+  private readonly appliedReverts = new Map<string, string>()
   /** A rewind attempt still resolving when the next request arrives. */
   private readonly rewinding = new Map<string, Promise<void>>()
   /** Sessions whose passed tools already carried no `subagent`, so it is said once. */
@@ -1043,6 +1049,7 @@ export class Sessions {
     this.forking.delete(sessionID)
     this.revertPending.delete(sessionID)
     this.stagedReverts.delete(sessionID)
+    this.appliedReverts.delete(sessionID)
     this.rewinding.delete(sessionID)
     const entry = this.entries.get(sessionID)
     if (!entry) return
@@ -1115,6 +1122,7 @@ export class Sessions {
           foreign === undefined
             ? { vibeSessionId: forked.sessionId, seen, cwd: parent.cwd }
             : { vibeSessionId: forked.sessionId, seen, cwd: parent.cwd, foreign }
+        if (this.disposed || this.closed.has(input.sessionID) || this.closed.has(input.parentID)) return
         this.pendingForks.set(input.sessionID, pendingFork)
         this.note("session.forked", {
           sessionID: input.sessionID,
@@ -1143,6 +1151,7 @@ export class Sessions {
    * registry. Keep that snapshot until the commit event or the prompt consumes it.
    */
   revertStaged(input: { readonly sessionID: string; readonly to: string }): void {
+    this.appliedReverts.delete(input.sessionID)
     const context = this.contexts.get(input.sessionID)
     this.stagedReverts.set(input.sessionID, {
       to: input.to,
@@ -1153,6 +1162,7 @@ export class Sessions {
   /** The host cleared a staged revert, so no prompt may treat it as committed. */
   revertCleared(sessionID: string): void {
     this.stagedReverts.delete(sessionID)
+    this.appliedReverts.delete(sessionID)
   }
 
   /**
@@ -1163,6 +1173,10 @@ export class Sessions {
    * a multi-message prompt cannot be named by Vibe's user-message cursor.
    */
   async reverted(input: { readonly sessionID: string; readonly to: string }): Promise<void> {
+    if (this.appliedReverts.get(input.sessionID) === input.to) {
+      this.appliedReverts.delete(input.sessionID)
+      return
+    }
     // Recorded before any await: a prompt that arrives while the journal is
     // being read must not be judged against the old delivered count.
     this.revertPending.add(input.sessionID)
@@ -1294,6 +1308,13 @@ export class Sessions {
     this.stagedReverts.clear()
     this.rewinding.clear()
     await Promise.allSettled(this.pending)
+    // Re-clear maps populated by handlers racing with disposal before awaiting tasks.
+    this.pendingForks.clear()
+    this.forking.clear()
+    this.revertPending.clear()
+    this.stagedReverts.clear()
+    this.appliedReverts.clear()
+    this.rewinding.clear()
     const results = await stopAll(this.owner).catch(() => undefined)
     for (const result of results?.values() ?? []) {
       if (!result.confirmed) this.note("teardown.unconfirmed", { note: result.note })
@@ -1416,6 +1437,7 @@ export class Sessions {
       const staged = this.stagedReverts.get(sessionID)
       if (staged !== undefined) {
         this.stagedReverts.delete(sessionID)
+        this.appliedReverts.set(sessionID, staged.to)
         this.revertPending.add(sessionID)
         await this.applyRevert(entry, staged.to, staged.context)
       }
@@ -1427,7 +1449,9 @@ export class Sessions {
     const restart =
       !unverified &&
       (reverted || fresh || (entry.vibeSessionId !== undefined && !extendsDelivered(entry.seen, visible.keys)))
-    const seedSession = !unverified && (entry.vibeSessionId === undefined || restart)
+    // Rewinding to message 0 empties Vibe's journal without forcing a fresh Vibe session;
+    // the next turn must still re-seed `<opencode-system>` / identity context.
+    const seedSession = !unverified && (entry.vibeSessionId === undefined || restart || entry.seen?.count === 0)
     const plan: Plan = {
       seedSession,
       restart,
@@ -1862,7 +1886,7 @@ export class Sessions {
       // The abort may have arrived while that lineage teardown held the turn: an
       // aborted turn never spawns, so the wait is followed by a fresh check.
       if (live.fenced.value) throw cancelled()
-      const client = await this.connection(entry, live)
+      let client = await this.connection(entry, live)
       const buildSystemPrompt = client.capabilities.systemPrompt
         ? () =>
             systemInstructions(
@@ -1871,7 +1895,9 @@ export class Sessions {
               this.seedNote(),
             )
         : undefined
-      const opened = await this.open(client, entry, live, buildSystemPrompt)
+      const openedSession = await this.open(client, entry, live, buildSystemPrompt)
+      client = openedSession.client
+      const opened = openedSession.response
       // A row storage still marks in flight is reconciled against the replay this
       // very load carried, before any setting is written and before anything is sent.
       if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
@@ -2350,14 +2376,24 @@ export class Sessions {
       await this.retire(entry, "immediate")
       client = await this.ensureClient(entry)
     }
+    const sys =
+      client.capabilities.systemPrompt && entry.lastSystemPrompt !== undefined && entry.lastSystemPrompt.length > 0
+        ? { append: entry.lastSystemPrompt }
+        : undefined
     entry.loading = true
     entry.replayed = []
     entry.replayedIds = []
     entry.replayId = undefined
     try {
-      const loaded = await client.loadSession(entry.vibeSessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
+      const loaded = await client.loadSession(
+        entry.vibeSessionId,
+        entry.cwd,
+        this.bridge?.servers(entry.sessionID) ?? [],
+        sys,
+      )
       this.trust(entry, loaded)
       entry.options = loaded.configOptions ?? []
+      entry.systemPromptApplied = client.capabilities.systemPrompt && entry.lastSystemPrompt !== undefined
       entry.messages = entry.replayed?.length ?? 0
     } finally {
       entry.loading = false
@@ -2386,23 +2422,49 @@ export class Sessions {
     entry: Entry,
     live: Live,
     buildSystemPrompt?: () => string | undefined,
-  ): Promise<SessionResponse> {
-    // Already open in this child: a later turn reuses it as it is (§3.1). A session
-    // whose marker still has to be settled is the exception — that needs the replay, so
-    // it is reopened rather than trusted, exactly as a restarted host would find it.
-    if (entry.options !== undefined && entry.vibeSessionId !== undefined && entry.unverified === undefined) {
+  ): Promise<{ readonly response: SessionResponse; readonly client: AcpClient }> {
+    // Already open in this child: a later turn reuses it when no pending replay or
+    // unapplied `systemPrompt` remains (§3.1).
+    if (
+      entry.options !== undefined &&
+      entry.vibeSessionId !== undefined &&
+      entry.unverified === undefined &&
+      (!client.capabilities.systemPrompt || entry.systemPromptApplied === true)
+    ) {
       this.note("session.reused", { sessionID: entry.sessionID })
-      return { sessionId: entry.vibeSessionId, configOptions: entry.options ?? [] }
+      return {
+        response: { sessionId: entry.vibeSessionId, configOptions: entry.options ?? [] },
+        client,
+      }
     }
+    let activeClient = client
     const toSystemParam = (text: string | undefined) =>
       text !== undefined && text.length > 0 ? { append: text } : undefined
     const sysBefore = buildSystemPrompt?.()
     const sys = toSystemParam(sysBefore)
     const servers = this.bridge?.servers(entry.sessionID) ?? []
+
+    const reloadOnFreshChild = async (sessionId: string, nextSys: string | undefined): Promise<SessionResponse> => {
+      await this.retire(entry, "immediate")
+      if (live.fenced.value) throw cancelled()
+      activeClient = await this.connection(entry, live)
+      entry.loading = true
+      entry.replayed = []
+      entry.replayedIds = []
+      entry.replayId = undefined
+      try {
+        const reloaded = await activeClient.loadSession(sessionId, entry.cwd, servers, toSystemParam(nextSys))
+        this.trust(entry, reloaded)
+        return reloaded
+      } finally {
+        entry.loading = false
+      }
+    }
+
     if (entry.vibeSessionId === undefined) {
       // The host-tool bridge is declared here when the option is on; otherwise
       // the wire is exactly what it always was: `mcpServers: []`.
-      const created = await client.newSession(entry.cwd, servers, sys)
+      const created = await activeClient.newSession(entry.cwd, servers, sys)
       this.trust(entry, created)
       entry.vibeSessionId = created.sessionId
       // A new session has consumed nothing and accepted nothing: those are known
@@ -2411,19 +2473,27 @@ export class Sessions {
       entry.baseline = { input: 0, cached: 0, output: 0 }
       entry.messages = 0
       entry.options = created.configOptions ?? []
-      // If trust just became known (`trusted`) and stripped `<cwd>/AGENTS.md` from the
-      // rendered system prompt, update Vibe's open options via `session/load` on the
-      // empty session so the duplicate file is not kept for the whole session lifetime.
+      let sysApplied = sysBefore
       const sysAfter = buildSystemPrompt?.()
       if (buildSystemPrompt !== undefined && sysAfter !== sysBefore) {
-        const updated = await client.loadSession(created.sessionId, entry.cwd, servers, toSystemParam(sysAfter))
-        this.trust(entry, updated)
-        entry.options = updated.configOptions ?? entry.options
+        // Retire before reloading so the same child never subscribes a second wrapper (`loadLeak`).
+        const updated = await reloadOnFreshChild(created.sessionId, sysAfter)
+        entry.options = updated.configOptions ?? []
+        sysApplied = sysAfter
       }
+      entry.lastSystemPrompt = sysApplied
+      entry.systemPromptApplied = activeClient.capabilities.systemPrompt
       this.note("session.created", { sessionID: entry.sessionID })
-      return { ...created, configOptions: entry.options }
+      return { response: { ...created, configOptions: entry.options }, client: activeClient }
     }
     const sessionId = entry.vibeSessionId
+    if (entry.child === activeClient && entry.options !== undefined) {
+      // Child already loaded once (e.g. `refreshReplay` before `lastSystemPrompt` existed);
+      // retire before loading with `systemPrompt` so only one listener wraps this session.
+      await this.retire(entry, "immediate")
+      if (live.fenced.value) throw cancelled()
+      activeClient = await this.connection(entry, live)
+    }
     entry.loading = true
     // The replay this load carries is the only evidence a stranded marker can be
     // reconciled against, so what it says about the user's messages is collected
@@ -2435,25 +2505,25 @@ export class Sessions {
     // into this snapshot: nothing here is a write this child has made (§3.2).
     entry.pinned = undefined
     try {
-      let loaded = await client.loadSession(sessionId, entry.cwd, servers, sys)
+      let loaded = await activeClient.loadSession(sessionId, entry.cwd, servers, sys)
       // The latest answer is the word, whether or not it reports anything: a load that
       // carries no `_meta` clears a status an earlier answer gave (§3.2).
       this.trust(entry, loaded)
+      let sysApplied = sysBefore
       const sysAfter = buildSystemPrompt?.()
       if (buildSystemPrompt !== undefined && sysAfter !== sysBefore) {
-        entry.replayed = []
-        entry.replayedIds = []
-        entry.replayId = undefined
-        loaded = await client.loadSession(sessionId, entry.cwd, servers, toSystemParam(sysAfter))
-        this.trust(entry, loaded)
+        loaded = await reloadOnFreshChild(sessionId, sysAfter)
+        sysApplied = sysAfter
       }
       entry.options = loaded.configOptions ?? []
+      entry.lastSystemPrompt = sysApplied
+      entry.systemPromptApplied = activeClient.capabilities.systemPrompt
       // The whole history is replayed, one user message per accepted prompt, so it is
       // also the count — the only place a row written before the count was kept can
       // learn it.
       if (entry.messages === undefined) entry.messages = entry.replayed?.length
       this.note("session.loaded", { sessionID: entry.sessionID })
-      return { ...loaded, sessionId }
+      return { response: { ...loaded, sessionId }, client: activeClient }
     } catch (error) {
       if (live.fenced.value) throw cancelled()
       throw loadFailure(sessionId, error)
@@ -2473,6 +2543,8 @@ export class Sessions {
     entry.messages = undefined
     entry.foreign = undefined
     entry.trust = undefined
+    entry.lastSystemPrompt = undefined
+    entry.systemPromptApplied = undefined
     try {
       await this.options.store.remove(STORAGE_SESSION + entry.sessionID)
     } catch (error) {
@@ -3098,12 +3170,22 @@ export class Sessions {
       return { action: "decline" }
     }
 
+    if (signal.aborted || this.disposed || this.closed.has(entry.sessionID)) {
+      return { action: "cancel" }
+    }
+
     let form: { readonly id: string }
     try {
       form = await forms.create({ sessionID: entry.sessionID, ...mapped.form })
     } catch (error) {
       this.note("elicitation.create-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
       return { action: "decline" }
+    }
+    if (signal.aborted || this.disposed || this.closed.has(entry.sessionID)) {
+      await forms
+        .cancel({ sessionID: entry.sessionID, formID: form.id, message: "The question was cancelled." })
+        .catch(() => undefined)
+      return { action: "cancel" }
     }
     const key = `${entry.sessionID}|${form.id}`
     this.elicitations.set(key, { sessionID: entry.sessionID, formID: form.id })
@@ -3112,6 +3194,7 @@ export class Sessions {
     const controller = new AbortController()
     const forward = () => controller.abort()
     signal.addEventListener("abort", forward, { once: true })
+    if (signal.aborted) controller.abort()
     const timer = setTimeout(
       () => controller.abort(),
       this.options.elicitationTimeoutMs ?? DEFAULT_ELICITATION_TIMEOUT_MS,
